@@ -6,7 +6,7 @@
 - 技术原理、镜像处理与坑位表：[docs/ARCHITECTURE_AND_GUIDE.md](docs/ARCHITECTURE_AND_GUIDE.md)
 - [English](#english)
 
-## 当前状态（实话实说）
+## 当前状态
 
 - **已验证通过**：干净克隆下编译 `gfxstream_backend.dll` 与 `crosvm.exe` 一次通过（Rust Release 0 告警）；`net_util`（7/7）与 `win_audio`（36/36）单元测试通过；整理前的实机 4 核战斗采样 A17 达 **57.51 FPS**、crDroid 13.1 达 **55.53 FPS**。
 - **整理后暂未测试**：为开源去掉本机硬编码路径和个人文件后，以下内容目前**仅过了语法/补丁检查，均暂未在实机或空环境重跑验证**：
@@ -15,10 +15,6 @@
   - `scripts/launch/launch-a17.ps1`，以及新版 `crosvm.exe` + `gfxstream_backend.dll` 的真机开机/游戏回归；
   - `crDroid 13.1` 尚未移植 A17 的 `glUnmapBuffer` 跳过补丁（高压波次掉帧仍未优化）。
 
-## 为什么 `guest/`、`src/aosp-extra/` 和 `src/digitalis/` 没有直接入库
-
-- **`guest/`**：40 GiB+ 系统镜像和本地用户数据，已在 `.gitignore` 整目录排除。
-- **`src/aosp-extra/` 与 `src/digitalis/`**：里面套了 12 个独立 `.git` 子仓库外加跨目录 Linux 软链，直接提交会变成坏掉的 gitlink 且在 Windows 检出异常。需要重编 ARM64 转译器时，运行 [fetch-berberis-deps.sh](scripts/build/fetch-berberis-deps.sh) 按锁定版本克隆并自动打上本地补丁（[0016](patches/0016-digitalis-build-glue.diff) / [0018](patches/0018-digitalis-optimizations.diff)）。
 
 ## 快速构建与启动
 
@@ -34,9 +30,6 @@ bash scripts/build/build-crosvm.sh
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/launch/launch-crdroid13.ps1
-# 安全关机（勿强杀进程）
-adb connect 127.0.0.1:6520
-adb -s 127.0.0.1:6520 shell setprop sys.powerctl shutdown
 ```
 
 ## 目录说明
