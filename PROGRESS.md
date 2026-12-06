@@ -12,8 +12,8 @@
 | **Stage 0–1** | `crosvm + WHPX` 启动到用户态并挂载 virtio 设备 | **通过** | Alpine Linux（`4.5 MB` initramfs）输出 `STAGE1_READY`；确认 Windows 2D `Scanout::flush()` 直接返回 `ErrUnspec`，图形必须走 `gfxstream`。 |
 | **Stage 2** | Windows 上 `gfxstream` Vulkan 与显示通路打通 | **通过** | 修复缺失 `vulkan_display` 引起的 `create_surface` 三方死锁、ANGLE Vulkan 后端（`#version 310 es`）与 Vulkan 1.4 白名单 `0012`；`vkmark` `5004`，`4096/4096` 离屏回读精确一致。 |
 | **Stage 3** | Android 正常进桌面、TCP ADB 与硬件 GLES/Vulkan | **全线通过** | A13 (`16833088`)、A15 (`12505007`)、A16 (`14421689`)、A17 (`16968706`) 与 crDroid 13.1 (`v13.1-20261202` Tablet) 均完成桌面、网络 `eth0`、ADB 与 ACPI S5 优雅关机。 |
-| **Stage 4** | 纯 ARM64 3D 手游实际流畅可玩 | **A17 + crDroid 13.1 通过** | 4 物理核绑核 + DigitalisX64 下：《明日方舟》纯战斗 A17 达 **57.51 FPS（锁60 95.4%）**，crDroid 13.1 达 **55.53 FPS（锁60 92.3%）**，音频 0 断音。 |
-| **Stage 5** | 产品化层（按键映射、手柄、多开、UI 启动器、录屏） | **未开始** | 当前专注底层引擎与性能优化，上层产品工具待后续规划。 |
+| **Stage 4** | 纯 ARM64 3D 手游实际流畅可玩 | **A17 + crDroid 13.1 通过** | 4 物理核绑核 + DigitalisX64 下：《明日方舟》纯战斗（14-21） A17 达 **57.51 FPS（锁60 95.4%）**，crDroid 13.1 达 **55.53 FPS（锁60 92.3%）**，音频 0 断音。 |
+| **Stage 5** | 产品化层（按键映射、手柄、多开、UI 启动器、录屏）、MAA截图增强加入 | **未开始** | 当前专注底层引擎与性能优化，上层产品工具待后续规划。 |
 
 ---
 
