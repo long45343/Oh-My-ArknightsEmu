@@ -1,0 +1,85 @@
+# ============================================================
+# LongAndroidEmu Root Repository .gitignore
+#
+# Tracked: scripts/, docs/, patches/, src/{crosvm,aosp,berberis-shim,ref-gfxstream-win}/
+# Excluded: ALL files under guest/, external nested checkouts, build outputs, toolchains, logs.
+# ============================================================
+
+# ---- Build artifacts (keep leading / so source dirs like src/crosvm/prebuilts/ are NOT ignored) ----
+/build/
+/dist/
+/toolchain/
+/prebuilts/
+/cache/
+target/
+**/target/
+**/objs/
+**/bazel-*/
+**/CMakeFiles/
+**/cmake-build-*/
+
+# ---- ALL guest images, kernels, initrds, disks, and local assets ----
+/guest/
+*.img
+*.cpio
+*.cpio.gz
+*.iso
+*.apk
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.xz
+*.zst
+*.7z
+
+# ---- External nested-git checkouts (fetched via scripts/build/fetch-berberis-deps.sh) ----
+# Excluded because they contain nested .git repos and Linux symlinks incompatible with direct root commits.
+/src/aosp-extra/
+/src/digitalis/
+
+# ---- Logs, dumps, scratch, and verification dirs ----
+/logs/
+/dumps/
+/tmp/
+/tmp_*/
+.clonetest/
+*.dmp
+*.dump
+*.stackdump
+*.log
+*.out
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Compiled binaries and Python bytecode ----
+*.o
+*.obj
+*.a
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.idb
+*.exe
+*.dll
+*.so
+*.dylib
+*.ko
+*.mod
+*.mod.c
+*.pyc
+__pycache__/
+*.pyo
+.pytest_cache/
+
+# ---- Local overrides ----
+local.properties
+*.local
+.env.local

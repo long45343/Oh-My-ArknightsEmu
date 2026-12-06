@@ -1,0 +1,74 @@
+# ============================================================
+# LongAndroidEmu 根仓库 .gitattributes
+#
+# Scripts must use LF, otherwise guest /init fails with "error -2"
+# (see docs/ARCHITECTURE_AND_GUIDE.md K31). Force eol=lf on text files.
+# ============================================================
+
+# ---- 默认：所有文本文件按 LF 检出 ----
+* text=auto eol=lf
+
+# ---- 明确指定（放在默认规则之后，优先级更高）----
+
+# 脚本与源码：必须 LF（K31）
+*.sh        text eol=lf
+*.bash      text eol=lf
+*.py        text eol=lf
+*.rs        text eol=lf
+*.c         text eol=lf
+*.cc        text eol=lf
+*.cpp       text eol=lf
+*.h         text eol=lf
+*.hpp       text eol=lf
+*.java      text eol=lf
+*.kt        text eol=lf
+*.md        text eol=lf
+*.txt       text eol=lf
+*.toml      text eol=lf
+*.json      text eol=lf
+*.yml       text eol=lf
+*.yaml      text eol=lf
+*.cmake    text eol=lf
+CMakeLists.txt text eol=lf
+*.proto     text eol=lf
+*.fbs       text eol=lf
+*.bp        text eol=lf
+*.te        text eol=lf
+*.xml       text eol=lf
+*.diff      text eol=lf
+*.patch     text eol=lf
+*.gitignore text eol=lf
+*.gitattributes text eol=lf
+*.ps1       text eol=lf
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+
+# ---- 二进制：一律不做换行转换 ----
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.gif       binary
+*.ico       binary
+*.pdf       binary
+*.zip       binary
+*.gz        binary
+*.xz        binary
+*.zst       binary
+*.bz2       binary
+*.tar       binary
+*.img       binary
+*.cpio      binary
+*.iso       binary
+*.apk       binary
+*.so        binary
+*.dll       binary
+*.exe       binary
+*.lib       binary
+*.a         binary
+*.o         binary
+*.obj       binary
+*.ko        binary
+*.dmp       binary
+*.pcap      binary
+*.raw       binary
+*.bin       binary
