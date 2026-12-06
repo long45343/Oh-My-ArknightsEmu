@@ -1,0 +1,14 @@
+diff --git a/cpu_emulation/intrinsics/arm64_to_all/include/berberis/intrinsics/intrinsics.h b/cpu_emulation/intrinsics/arm64_to_all/include/berberis/intrinsics/intrinsics.h
+index 575d356..a26eb3f 100644
+--- a/cpu_emulation/intrinsics/arm64_to_all/include/berberis/intrinsics/intrinsics.h
++++ b/cpu_emulation/intrinsics/arm64_to_all/include/berberis/intrinsics/intrinsics.h
+@@ -21,6 +21,9 @@
+ 
+ namespace berberis::intrinsics {
+ 
++// 生成文件必须放在命名空间内：它用的是未限定名（与 riscv64_to_all 版一致）。
++#include "berberis/intrinsics/intrinsics-inl.h"  // NOLINT: generated file!
++
+ void InitState();
+ 
+ }  // namespace berberis::intrinsics

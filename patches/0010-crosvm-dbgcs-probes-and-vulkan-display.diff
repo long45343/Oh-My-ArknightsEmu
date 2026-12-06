@@ -1,0 +1,308 @@
+diff --git a/gpu_display/src/gpu_display_win/mod.rs b/gpu_display/src/gpu_display_win/mod.rs
+index 381a29a..925c7ba 100644
+--- a/gpu_display/src/gpu_display_win/mod.rs
++++ b/gpu_display/src/gpu_display_win/mod.rs
+@@ -132,6 +132,10 @@ impl DisplayWin {
+         let (host_display_sender, host_display_receiver) = channel();
+ 
+         // Post a message to the WndProc thread to create the surface.
++        error!(
++            "DBGCS create_surface begin surface={} scanout={}",
++            surface_id, scanout_id
++        );
+         self.wndproc_thread
+             .post_display_command(DisplaySendToWndProc::CreateSurface {
+                 scanout_id,
+@@ -194,6 +198,7 @@ impl DisplayWin {
+                     )
+                 }),
+                 callback: Box::new(move |success| {
++                    error!("DBGCS callback send success={}", success);
+                     if let Err(e) = result_sender.send(success) {
+                         error!("Failed to send surface creation result: {}", e);
+                     }
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+index 5e1f411..0a875c6 100644
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -151,7 +151,11 @@ impl Surface {
+             window.scanout_id()
+         );
+ 
+-        let initial_host_viewport_size = window.get_client_rect().context(CONTEXT_MESSAGE)?.size;
++        // 本地修改：窗口此时可能还没有实际尺寸，先用显示参数作为初始视口。
++        let initial_host_viewport_size = {
++            let (width, height) = display_params.get_virtual_display_size();
++            size2(width as i32, height as i32)
++        };
+         let virtual_display_size = {
+             let (width, height) = display_params.get_virtual_display_size();
+             size2(width, height).checked_cast()
+diff --git a/gpu_display/src/gpu_display_win/virtual_display_manager.rs b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+index a5c33b0..b66fe6c 100644
+--- a/gpu_display/src/gpu_display_win/virtual_display_manager.rs
++++ b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++use euclid::rect;
+ use euclid::Box2D;
+ use euclid::Size2D;
+ use euclid::Transform2D;
+@@ -16,24 +17,35 @@ type HostToGuestTransform = Transform2D<f64, HostWindowSpace, VirtualDisplaySpac
+ /// This struct is managing the host window to guest display coordinates transform.
+ pub struct NoopVirtualDisplayManager {
+     host_to_guest_transform: HostToGuestTransform,
++    // 本地修改：窗口尚未完成尺寸设置时，也要能用显示参数作为初始视口。
++    host_viewport_size: HostWindowSize,
+ }
+ 
+ impl NoopVirtualDisplayManager {
+     pub fn new(
+-        _host_viewport_size: &HostWindowSize,
++        host_viewport_size: &HostWindowSize,
+         _virtual_display_size: &VirtualDisplaySize,
+     ) -> Self {
+         Self {
+             host_to_guest_transform: Default::default(),
++            host_viewport_size: *host_viewport_size,
+         }
+     }
+ 
+     /// Returns the rectangle to show the virtual display in the host window coordinate.
+     pub fn get_virtual_display_projection_box(&self) -> Box2D<i32, HostWindowSpace> {
+-        Default::default()
++        rect(
++            0,
++            0,
++            self.host_viewport_size.width,
++            self.host_viewport_size.height,
++        )
++        .to_box2d()
+     }
+ 
+-    pub fn update_host_guest_transforms(&mut self, _host_viewport_size: &HostWindowSize) {}
++    pub fn update_host_guest_transforms(&mut self, host_viewport_size: &HostWindowSize) {
++        self.host_viewport_size = *host_viewport_size;
++    }
+ 
+     pub fn get_host_to_guest_transform(&self) -> &HostToGuestTransform {
+         &self.host_to_guest_transform
+diff --git a/gpu_display/src/gpu_display_win/window_manager.rs b/gpu_display/src/gpu_display_win/window_manager.rs
+index f9ca33d..48e6fff 100644
+--- a/gpu_display/src/gpu_display_win/window_manager.rs
++++ b/gpu_display/src/gpu_display_win/window_manager.rs
+@@ -5,14 +5,28 @@
+ use std::rc::Rc;
+ 
+ use anyhow::Result;
++use base::info;
+ use base::Tube;
++use euclid::point2;
++use euclid::size2;
++use winapi::shared::windef::RECT;
++use winapi::um::winuser::AdjustWindowRectEx;
++use winapi::um::winuser::GetWindowLongW;
++use winapi::um::winuser::GWL_EXSTYLE;
++use winapi::um::winuser::GWL_STYLE;
++use winapi::um::winuser::SWP_SHOWWINDOW;
+ 
++use super::math_util::Rect;
+ use super::math_util::Size;
+ use super::surface::DisplayProperties;
++use super::window::BasicWindow;
+ use super::window::GuiWindow;
+ use super::window_message_processor::WindowPosMessage;
+ 
+-pub(crate) struct NoopWindowManager {}
++pub(crate) struct NoopWindowManager {
++    // 本地修改：保存显示参数，用于给窗口设置合适尺寸并显示出来。
++    display_properties: DisplayProperties,
++}
+ 
+ impl NoopWindowManager {
+     /// If initialized in fullscreen mode, we would use 16:9 aspect ratio when switching to windowed
+@@ -20,16 +34,51 @@ impl NoopWindowManager {
+     /// be routed to `WindowManager`.
+     pub fn new(
+         _window: &GuiWindow,
+-        _display_properties: &DisplayProperties,
++        display_properties: &DisplayProperties,
+         _initial_host_viewport_size: Size,
+         _gpu_main_display_tube: Option<Rc<Tube>>,
+     ) -> Result<Self> {
+-        Ok(Self {})
++        Ok(Self {
++            display_properties: display_properties.clone(),
++        })
+     }
+ 
+     /// This should be called only after window messages can be routed to `WindowManager`, since we
+     /// rely on them to properly set the host viewport size after resizing the window.
+-    pub fn set_initial_window_pos(&mut self, _window: &GuiWindow) -> Result<()> {
++    pub fn set_initial_window_pos(&mut self, window: &GuiWindow) -> Result<()> {
++        let client_w = self.display_properties.window_width as i32;
++        let client_h = self.display_properties.window_height as i32;
++
++        // SAFETY:
++        // Safe because `GuiWindow` object won't outlive the HWND.
++        let hwnd = unsafe { window.handle() };
++        // SAFETY:
++        // Safe because `hwnd` is a valid window handle.
++        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
++        // SAFETY:
++        // Safe because `hwnd` is a valid window handle.
++        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
++
++        let mut r = RECT {
++            left: 0,
++            top: 0,
++            right: client_w,
++            bottom: client_h,
++        };
++        // SAFETY:
++        // Safe because `r` points to a valid RECT and the styles are valid.
++        unsafe { AdjustWindowRectEx(&mut r, style, 0, ex_style) };
++        let window_w = r.right - r.left;
++        let window_h = r.bottom - r.top;
++
++        info!(
++            "Setting initial window pos: client {}x{}, window {}x{}, hidden={}",
++            client_w, client_h, window_w, window_h, self.display_properties.start_hidden
++        );
++        if !self.display_properties.start_hidden {
++            let window_rect = Rect::new(point2(100, 100), size2(window_w, window_h));
++            window.set_pos(&window_rect, SWP_SHOWWINDOW)?;
++        }
+         Ok(())
+     }
+ 
+diff --git a/gpu_display/src/gpu_display_win/window_message_dispatcher.rs b/gpu_display/src/gpu_display_win/window_message_dispatcher.rs
+index 5359a92..ce7231e 100644
+--- a/gpu_display/src/gpu_display_win/window_message_dispatcher.rs
++++ b/gpu_display/src/gpu_display_win/window_message_dispatcher.rs
+@@ -359,6 +359,7 @@ impl WindowMessageDispatcher {
+         } = *packet;
+         match msg {
+             WM_USER_HANDLE_DISPLAY_MESSAGE_INTERNAL => {
++                error!("DBGCS dispatcher got display msg");
+                 let _trace_event =
+                     trace_event!(gpu_display, "WM_USER_HANDLE_DISPLAY_MESSAGE_INTERNAL");
+                 // SAFETY:
+@@ -390,7 +391,10 @@ impl WindowMessageDispatcher {
+                 function,
+                 callback,
+             } => {
+-                callback(self.create_surface(scanout_id, function));
++                error!("DBGCS handle CreateSurface scanout={}", scanout_id);
++                let result = self.create_surface(scanout_id, function);
++                error!("DBGCS CreateSurface done ok={}", result);
++                callback(result);
+             }
+             DisplaySendToWndProc::ReleaseSurface { surface_id } => self.release_surface(surface_id),
+             DisplaySendToWndProc::ImportEventDevice {
+diff --git a/gpu_display/src/gpu_display_win/window_procedure_thread.rs b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+index a66b438..a9fa9cb 100644
+--- a/gpu_display/src/gpu_display_win/window_procedure_thread.rs
++++ b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+@@ -50,6 +50,15 @@ use winapi::um::winbase::INFINITE;
+ use winapi::um::winbase::WAIT_OBJECT_0;
+ use winapi::um::winnt::MAXIMUM_WAIT_OBJECTS;
+ use winapi::um::winuser::*;
++use winapi::um::errhandlingapi::GetLastError;
++use winapi::um::processthreadsapi::GetCurrentThreadId;
++
++// 本地修改：设置线程 DPI 感知，避免 Windows 把窗口再缩放一次。
++type DPI_AWARENESS_CONTEXT = isize;
++const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: DPI_AWARENESS_CONTEXT = -4;
++extern "system" {
++    fn SetThreadDpiAwarenessContext(dpiContext: DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT;
++}
+ 
+ use super::window::get_current_module_handle;
+ use super::window::GuiWindow;
+@@ -129,6 +138,8 @@ impl MsgWaitContext {
+         let num_handles = self.raw_handles.len();
+         // Safe because the caller is required to guarantee that the handles are valid, and failures
+         // are handled below.
++        // 本地修改：MWMO_INPUTAVAILABLE 保证队列里已有的消息也能唤醒消息循环，
++        // 避免在 create_surface 时因丢失唤醒而死锁。
+         let result = MsgWaitForMultipleObjects(
+             num_handles as DWORD,
+             self.raw_handles.as_ptr(),
+@@ -310,7 +321,19 @@ impl WindowProcedureThread {
+         }
+         // SAFETY:
+         // Safe because the message loop is still running.
+-        if unsafe { PostMessageW(self.message_router_handle, msg, w_param, l_param) } == 0 {
++        let post_ret =
++            unsafe { PostMessageW(self.message_router_handle, msg, w_param, l_param) };
++        let post_err = unsafe { GetLastError() };
++        let mut win_pid: u32 = 0;
++        let win_tid =
++            unsafe { GetWindowThreadProcessId(self.message_router_handle, &mut win_pid) };
++        let cur_tid = unsafe { GetCurrentThreadId() };
++        let is_window = unsafe { IsWindow(self.message_router_handle) };
++        error!(
++            "DBGCS PostMessage hwnd={:p} msg={} ret={} err={} win_tid={} cur_tid={} is_window={}",
++            self.message_router_handle, msg, post_ret, post_err, win_tid, cur_tid, is_window
++        );
++        if post_ret == 0 {
+             syscall_bail!("Failed to call PostMessageW()");
+         }
+         Ok(())
+@@ -338,6 +361,10 @@ impl WindowProcedureThread {
+         gpu_main_display_tube: Option<Tube>,
+         close_requested_event: Event,
+     ) {
++        // SAFETY: 调用 Win32 API 设置线程 DPI 感知。
++        unsafe {
++            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
++        }
+         let gpu_main_display_tube = gpu_main_display_tube.map(Rc::new);
+         // SAFETY:
+         // Safe because the dispatcher will take care of the lifetime of the `MessageOnlyWindow` and
+@@ -467,6 +494,15 @@ impl WindowProcedureThread {
+                 if new_message.message == WM_QUIT {
+                     return false;
+                 }
++                if new_message.message == WM_USER_HANDLE_DISPLAY_MESSAGE_INTERNAL {
++                    error!(
++                        "DBGCS peek hwnd={:p} msg={} wparam={} lparam={}",
++                        new_message.hwnd,
++                        new_message.message,
++                        new_message.wParam,
++                        new_message.lParam
++                    );
++                }
+                 TranslateMessage(&new_message);
+                 DispatchMessageW(&new_message);
+             }
+@@ -571,7 +607,12 @@ impl WindowProcedureThread {
+                     })?
+                     .as_str(),
+                 /* title */ Self::get_window_title().as_str(),
+-                /* dw_style */ WS_POPUP | WS_CLIPCHILDREN,
++                /* dw_style */ WS_POPUP
++                    | WS_CLIPCHILDREN
++                    | WS_CAPTION
++                    | WS_SYSMENU
++                    | WS_THICKFRAME
++                    | WS_MINIMIZEBOX,
+                 // The window size and style can be adjusted later when `Surface` is created.
+                 &size2(1, 1),
+             )?);
+@@ -587,6 +628,12 @@ impl WindowProcedureThread {
+     ) -> LRESULT {
+         let dispatcher_ptr = GetPropW(hwnd, win32_wide_string(DISPATCHER_PROPERTY_NAME).as_ptr())
+             as *mut WindowMessageDispatcher;
++        if msg == WM_USER_HANDLE_DISPLAY_MESSAGE_INTERNAL {
++            error!(
++                "DBGCS wnd_proc hwnd={:p} msg={} dispatcher={:p}",
++                hwnd, msg, dispatcher_ptr
++            );
++        }
+         if let Some(dispatcher) = dispatcher_ptr.as_mut() {
+             if let Some(ret) =
+                 dispatcher.dispatch_window_message(hwnd, &MessagePacket::new(msg, w_param, l_param))

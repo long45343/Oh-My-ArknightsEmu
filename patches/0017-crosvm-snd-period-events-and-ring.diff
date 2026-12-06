@@ -1,0 +1,203 @@
+diff --git a/src/crosvm/devices/device_virtio_snd/src/common_backend/async_funcs.rs b/src/crosvm/devices/device_virtio_snd/src/common_backend/async_funcs.rs
+index 4d94830..79a23ca 100644
+--- a/src/crosvm/devices/device_virtio_snd/src/common_backend/async_funcs.rs
++++ b/src/crosvm/devices/device_virtio_snd/src/common_backend/async_funcs.rs
+@@ -14,6 +14,30 @@ use std::time::Duration;
+ use async_trait::async_trait;
+ use audio_streams::capture::AsyncCaptureBuffer;
+ use audio_streams::AsyncPlaybackBuffer;
++
++// LongAndroidEmu: virtio-snd 规范要求设备在播放周期结束时通过事件队列通知 guest
++// （VIRTIO_SND_EVT_PCM_PERIOD_ELAPSED）。原实现把事件队列整个丢弃、从不通知，
++// 结果 guest 的播放指针只能等自己的超时（实测约 50ms）再推进，听感就是
++// “响 40ms、静 50ms”的切片。这里把工作器的完成信号转给事件队列任务。
++thread_local! {
++    static PERIOD_EVENT_SENDER: std::cell::RefCell<Option<mpsc::UnboundedSender<u32>>> =
++        const { std::cell::RefCell::new(None) };
++}
++
++pub fn set_period_event_sender(tx: mpsc::UnboundedSender<u32>) {
++    PERIOD_EVENT_SENDER.with(|cell| {
++        *cell.borrow_mut() = Some(tx);
++    });
++}
++
++fn notify_period_elapsed(stream_id: u32) {
++    PERIOD_EVENT_SENDER.with(|cell| {
++        if let Some(tx) = cell.borrow().as_ref() {
++            // 事件队列满或任务已退出时直接丢弃，绝不能在音频线程上阻塞。
++            let _ = tx.unbounded_send(stream_id);
++        }
++    });
++}
+ use audio_streams::BoxError;
+ use base::debug;
+ use base::error;
+@@ -363,6 +387,7 @@ pub async fn start_pcm_worker(
+     card_index: usize,
+     muted: Rc<AtomicBool>,
+     release_signal: Rc<(AsyncRwLock<bool>, Condvar)>,
++    stream_id: u32,
+ ) -> Result<(), Error> {
+     let res = pcm_worker_loop(
+         ex,
+@@ -374,6 +399,7 @@ pub async fn start_pcm_worker(
+         card_index,
+         muted,
+         release_signal,
++        stream_id,
+     )
+     .await;
+     *status_mutex.lock().await = WorkerStatus::Quit;
+@@ -400,6 +426,7 @@ async fn pcm_worker_loop(
+     card_index: usize,
+     muted: Rc<AtomicBool>,
+     release_signal: Rc<(AsyncRwLock<bool>, Condvar)>,
++    stream_id: u32,
+ ) -> Result<(), Error> {
+     let on_release = async {
+         await_reset_signal(Some(&*release_signal)).await;
+@@ -484,6 +511,8 @@ async fn pcm_worker_loop(
+                             Some(&mut desc_chain.reader)
+                         };
+                         let status = write_data(dst_buf, reader, buffer_writer).await.into();
++                        // 一个 guest 缓冲已经写进端点，按规范通知 guest 周期结束。
++                        notify_period_elapsed(stream_id);
+                         sender
+                             .send(PcmResponse {
+                                 desc_chain,
+diff --git a/src/crosvm/devices/device_virtio_snd/src/common_backend/mod.rs b/src/crosvm/devices/device_virtio_snd/src/common_backend/mod.rs
+index dcbca68..bbf437f 100644
+--- a/src/crosvm/devices/device_virtio_snd/src/common_backend/mod.rs
++++ b/src/crosvm/devices/device_virtio_snd/src/common_backend/mod.rs
+@@ -37,7 +37,9 @@ use devices::virtio::DeviceType;
+ use devices::virtio::Interrupt;
+ use devices::virtio::Queue;
+ use devices::virtio::VirtioDevice;
++use data_model::Le32;
+ use futures::channel::mpsc;
++use futures::StreamExt;
+ use futures::channel::oneshot;
+ use futures::channel::oneshot::Canceled;
+ use futures::future::FusedFuture;
+@@ -624,10 +626,15 @@ fn run_worker(
+             stream_info_builders.len(),
+         );
+     }
++    // LongAndroidEmu: 事件里要带流编号，按构建顺序赋值（与 guest 侧 index 一致）。
+     let streams: Vec<AsyncRwLock<StreamInfo>> = stream_info_builders
+         .into_iter()
+-        .map(StreamInfoBuilder::build)
+-        .map(AsyncRwLock::new)
++        .enumerate()
++        .map(|(i, builder)| {
++            let mut info = StreamInfoBuilder::build(builder);
++            info.stream_id = i as u32;
++            AsyncRwLock::new(info)
++        })
+         .collect();
+ 
+     let (tx_send, mut tx_recv) = mpsc::unbounded();
+@@ -678,13 +685,42 @@ fn run_worker(
+ 
+     let (ctrl_queue, mut ctrl_queue_evt) = queues.remove(0);
+     let ctrl_queue = Rc::new(AsyncRwLock::new(ctrl_queue));
+-    let (_event_queue, _event_queue_evt) = queues.remove(0);
++    // LongAndroidEmu: 事件队列原来被整体丢弃，导致 guest 收不到“周期已播完”，
++    // 只能靠自身超时推进播放指针（实测每 40ms 音频后静音 50ms）。这里保留它，
++    // 由播放工作器投递 stream id，事件任务负责把 virtio_snd_event 写回 guest。
++    let (event_queue, _event_queue_evt) = queues.remove(0);
++    let event_queue = Rc::new(AsyncRwLock::new(event_queue));
++    let (period_tx, mut period_rx) = futures::channel::mpsc::unbounded::<u32>();
++    async_funcs::set_period_event_sender(period_tx);
+     let (tx_queue, tx_queue_evt) = queues.remove(0);
+     let (rx_queue, rx_queue_evt) = queues.remove(0);
+ 
+     let tx_queue = Rc::new(AsyncRwLock::new(tx_queue));
+     let rx_queue = Rc::new(AsyncRwLock::new(rx_queue));
+ 
++    // LongAndroidEmu: 把“周期已播完”写进事件队列并中断 guest。
++    {
++        let eq = event_queue.clone();
++        ex.spawn_local(async move {
++            while let Some(stream_id) = period_rx.next().await {
++                let mut q = eq.lock().await;
++                if let Some(mut desc) = q.pop() {
++                    let evt = virtio_snd_event {
++                        hdr: virtio_snd_hdr {
++                            code: Le32::from(VIRTIO_SND_EVT_PCM_PERIOD_ELAPSED),
++                        },
++                        data: Le32::from(stream_id),
++                    };
++                    if desc.writer.write_obj(evt).is_ok() {
++                        q.add_used(desc);
++                        q.trigger_interrupt();
++                    }
++                }
++            }
++        })
++        .detach();
++    }
++
+     // Exit if the kill event is triggered.
+     let f_kill = async_utils::await_and_exit(&ex, kill_evt).fuse();
+ 
+@@ -747,7 +783,11 @@ fn run_worker(
+         Ok(q) => q.into_inner(),
+         Err(_) => panic!("Too many refs to rx_queue"),
+     };
+-    let queues = vec![ctrl_queue, _event_queue, tx_queue, rx_queue];
++    let event_queue = match Rc::try_unwrap(event_queue) {
++        Ok(q) => q.into_inner(),
++        Err(_) => panic!("Too many refs to event_queue"),
++    };
++    let queues = vec![ctrl_queue, event_queue, tx_queue, rx_queue];
+ 
+     WorkerReturn {
+         control_tube: control_tube.into(),
+diff --git a/src/crosvm/devices/device_virtio_snd/src/common_backend/stream_info.rs b/src/crosvm/devices/device_virtio_snd/src/common_backend/stream_info.rs
+index 35983b2..06df134 100644
+--- a/src/crosvm/devices/device_virtio_snd/src/common_backend/stream_info.rs
++++ b/src/crosvm/devices/device_virtio_snd/src/common_backend/stream_info.rs
+@@ -100,6 +100,8 @@ impl StreamInfoBuilder {
+ ///
+ /// To create a StreamInfo, see [`StreamInfo::builder()`] and [`StreamInfoBuilder::build()`].
+ pub struct StreamInfo {
++    // LongAndroidEmu: virtio-snd 的流编号，发送“周期已播完”事件时要带上它。
++    pub(crate) stream_id: u32,
+     pub(crate) stream_source: Option<SysAudioStreamSource>,
+     stream_source_generator: Arc<SysAudioStreamSourceGenerator>,
+     pub(crate) muted: Rc<AtomicBool>,
+@@ -186,6 +188,7 @@ impl Drop for StreamInfo {
+ impl From<StreamInfoBuilder> for StreamInfo {
+     fn from(builder: StreamInfoBuilder) -> Self {
+         StreamInfo {
++            stream_id: 0,
+             muted: Rc::new(AtomicBool::new(false)),
+             stream_source: None,
+             stream_source_generator: builder.stream_source_generator,
+@@ -339,6 +342,7 @@ impl StreamInfo {
+             self.card_index,
+             self.muted.clone(),
+             release_signal,
++            self.stream_id,
+         );
+         self.worker_future = Some(Box::new(ex.spawn_local(f).into_future()));
+         self.ex = Some(ex.clone());
+diff --git a/src/crosvm/win_audio/src/intermediate_resampler_buffer.rs b/src/crosvm/win_audio/src/intermediate_resampler_buffer.rs
+index f97d6e4..92dff05 100644
+--- a/src/crosvm/win_audio/src/intermediate_resampler_buffer.rs
++++ b/src/crosvm/win_audio/src/intermediate_resampler_buffer.rs
+@@ -21,7 +21,11 @@ use crate::ER8BResamplerRes_r8brr24;
+ // Increasing this constant won't do much now. In the future, we may want to read from the shm
+ // buffer mulitple times in a row to prevent the chance of us running out of audio frames to write
+ // to the Windows audio engine buffer.
+-const PERIOD_COUNT: usize = 4;
++// LongAndroidEmu: guest 的 HAL 一次写入 4096 帧（48kHz 下 85ms），而这里原先只有
++// 4 个引擎周期（10ms×4 = 40ms）的环形空间。宿主每吃满 40ms 就得等 guest 再写，
++// 期间 virtio-snd 断流、guest 停流重启，听感就是每 40ms 一片。
++// 12 个周期 = 120ms，足以完整吸收一次 85ms 写入并留出余量。
++const PERIOD_COUNT: usize = 12;
+ pub const STEREO_CHANNEL_COUNT: usize = win_audio_impl::STEREO_CHANNEL_COUNT as usize;
+ const MONO_CHANNEL_COUNT: usize = win_audio_impl::MONO_CHANNEL_COUNT as usize;
+ pub const BYTES_PER_32FLOAT: usize = 4;

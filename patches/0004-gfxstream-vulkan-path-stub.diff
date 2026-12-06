@@ -1,0 +1,54 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 766589f..3aed5a9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -82,7 +82,7 @@ else()
+     SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g3 -O3")
+ endif()
+ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+-set(CMAKE_CXX_STANDARD 17)
++set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_C_STANDARD 11)
+ 
+ if (APPLE)
+diff --git a/host/CMakeLists.txt b/host/CMakeLists.txt
+index 31a6358..e409e41 100644
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -128,7 +128,6 @@ target_compile_options(
+     PRIVATE
+     -Wall
+     -Wextra
+-    -Werror
+     -Wno-missing-field-initializers
+     -Wno-unused-parameter
+     -Wno-unused-private-field
+diff --git a/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp b/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
+index f187cb3..1fb2078 100644
+--- a/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
++++ b/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
+@@ -14,6 +14,12 @@
+ 
+ #include "host-common/opengl/NativeGpuInfo.h"
+ #include "host-common/opengl/emugl_config.h"
++// Standalone build: emulator config module is not linked.
++__attribute__((weak))
++const char* emuglConfig_get_vulkan_runtime_full_path() {
++    return "vulkan-1.dll";
++}
++
+ 
+ #include "aemu/base/StringFormat.h"
+ #include "aemu/base/containers/SmallVector.h"
+diff --git a/host/vulkan/CMakeLists.txt b/host/vulkan/CMakeLists.txt
+index 487dda9..bf1bee5 100644
+--- a/host/vulkan/CMakeLists.txt
++++ b/host/vulkan/CMakeLists.txt
+@@ -68,7 +68,6 @@ target_compile_options(gfxstream-vulkan-server
+     PRIVATE
+     -Wall
+     -Wextra
+-    -Werror
+     -Wno-missing-field-initializers
+     -Wno-unused-parameter
+     -Wno-unused-private-field

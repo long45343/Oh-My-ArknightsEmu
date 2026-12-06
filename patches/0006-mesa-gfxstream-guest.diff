@@ -1,0 +1,27 @@
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 1e85f55..7c2e9ae 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -3973,10 +3973,8 @@ VkResult ResourceTracker::on_vkAllocateMemory(void* context, VkResult input_resu
+                 }
+             } else {
+                 const VkImageSubresource imageSubresource = {
+-                    .aspectMask =
+-                        (imageCreateInfo.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+-                            ? VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT
+-                            : VK_IMAGE_ASPECT_COLOR_BIT,
++                    // 宿主侧图像按 LINEAR 创建，查询布局必须用 COLOR_BIT
++                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                     .mipLevel = 0,
+                     .arrayLayer = 0,
+                 };
+@@ -7733,6 +7731,9 @@ VkResult ResourceTracker::on_vkGetPhysicalDeviceImageFormatProperties2(
+                 // Remove the drmFmtMod from the localImageFormatInfo
+                 vk_filter_struct(&localImageFormatInfo,
+                                  PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++                // Windows 宿主不支持 DMA_BUF 句柄类型，外部内存格式查询不要下发
++                vk_filter_struct(&localImageFormatInfo,
++                                 PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+                 mesa_logd(
+                     "getPhysicalDeviceImageFormatProperties2: emulating DRM_FORMAT_MOD_LINEAR with "
+                     "VK_IMAGE_TILING_OPTIMAL");

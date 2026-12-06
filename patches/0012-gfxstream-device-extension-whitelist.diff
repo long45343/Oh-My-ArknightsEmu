@@ -1,0 +1,170 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 766589f..3aed5a9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -82,7 +82,7 @@ else()
+     SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g3 -O3")
+ endif()
+ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+-set(CMAKE_CXX_STANDARD 17)
++set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_C_STANDARD 11)
+ 
+ if (APPLE)
+diff --git a/host/CMakeLists.txt b/host/CMakeLists.txt
+index 31a6358..e409e41 100644
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -128,7 +128,6 @@ target_compile_options(
+     PRIVATE
+     -Wall
+     -Wextra
+-    -Werror
+     -Wno-missing-field-initializers
+     -Wno-unused-parameter
+     -Wno-unused-private-field
+diff --git a/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp b/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
+index f187cb3..1fb2078 100644
+--- a/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
++++ b/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
+@@ -14,6 +14,12 @@
+ 
+ #include "host-common/opengl/NativeGpuInfo.h"
+ #include "host-common/opengl/emugl_config.h"
++// Standalone build: emulator config module is not linked.
++__attribute__((weak))
++const char* emuglConfig_get_vulkan_runtime_full_path() {
++    return "vulkan-1.dll";
++}
++
+ 
+ #include "aemu/base/StringFormat.h"
+ #include "aemu/base/containers/SmallVector.h"
+diff --git a/host/vulkan/CMakeLists.txt b/host/vulkan/CMakeLists.txt
+index 487dda9..bf1bee5 100644
+--- a/host/vulkan/CMakeLists.txt
++++ b/host/vulkan/CMakeLists.txt
+@@ -68,7 +68,6 @@ target_compile_options(gfxstream-vulkan-server
+     PRIVATE
+     -Wall
+     -Wextra
+-    -Werror
+     -Wno-missing-field-initializers
+     -Wno-unused-parameter
+     -Wno-unused-private-field
+diff --git a/host/vulkan/VkDecoderGlobalState.cpp b/host/vulkan/VkDecoderGlobalState.cpp
+index f79a06d..93502f4 100644
+--- a/host/vulkan/VkDecoderGlobalState.cpp
++++ b/host/vulkan/VkDecoderGlobalState.cpp
+@@ -14,6 +14,7 @@
+ #include "VkDecoderGlobalState.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <functional>
+ #include <list>
+ #include <memory>
+@@ -1706,6 +1707,59 @@ class VkDecoderGlobalState::Impl {
+             physicalDeviceMemoryHelper->getGuestMemoryProperties();
+     }
+ 
++        // LD: keep the guest extension surface aligned with what this host build can marshal.
++        static bool isSupportedDeviceExtension(const char* name) {
++            static const char* kSupported[] = {
++                "VK_KHR_swapchain",
++                "VK_KHR_external_memory",
++                "VK_KHR_external_memory_fd",
++                "VK_KHR_external_memory_win32",
++                "VK_KHR_external_semaphore",
++                "VK_KHR_external_semaphore_fd",
++                "VK_KHR_external_semaphore_win32",
++                "VK_KHR_dedicated_allocation",
++                "VK_KHR_get_memory_requirements2",
++                "VK_KHR_bind_memory2",
++                "VK_KHR_image_format_list",
++                "VK_EXT_image_drm_format_modifier",
++                "VK_KHR_maintenance1",
++                "VK_KHR_maintenance2",
++                "VK_KHR_maintenance3",
++                "VK_KHR_maintenance4",
++                "VK_KHR_maintenance5",
++                "VK_KHR_sampler_ycbcr_conversion",
++                "VK_KHR_create_renderpass2",
++                "VK_KHR_copy_commands2",
++                "VK_KHR_dynamic_rendering",
++                "VK_KHR_synchronization2",
++                "VK_KHR_timeline_semaphore",
++                "VK_KHR_buffer_device_address",
++                "VK_EXT_descriptor_indexing",
++                "VK_KHR_shader_float16_int8",
++                "VK_KHR_8bit_storage",
++                "VK_KHR_16bit_storage",
++                "VK_KHR_vulkan_memory_model",
++                "VK_KHR_spirv_1_4",
++                "VK_KHR_shader_draw_parameters",
++                "VK_KHR_shader_subgroup_extended_types",
++                "VK_KHR_shader_atomic_int64",
++                "VK_KHR_shader_clock",
++                "VK_KHR_relaxed_block_layout",
++                "VK_KHR_uniform_buffer_standard_layout",
++                "VK_EXT_scalar_block_layout",
++                "VK_KHR_storage_buffer_storage_class",
++                "VK_KHR_variable_pointers",
++                "VK_EXT_external_memory_host",
++                "VK_EXT_private_data",
++            };
++            for (const char* s : kSupported) {
++                if (strcmp(name, s) == 0) {
++                    return true;
++                }
++            }
++            return false;
++        }
++
+     VkResult on_vkEnumerateDeviceExtensionProperties(android::base::BumpPool* pool,
+                                                      VkSnapshotApiCallInfo*,
+                                                      VkPhysicalDevice boxed_physicalDevice,
+@@ -1715,14 +1769,6 @@ class VkDecoderGlobalState::Impl {
+         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
+         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
+ 
+-        bool shouldPassthrough = !m_vkEmulation->isYcbcrEmulationEnabled();
+-#if defined(__APPLE__)
+-        shouldPassthrough = shouldPassthrough && !m_vkEmulation->supportsMoltenVk();
+-#endif
+-        if (shouldPassthrough) {
+-            return vk->vkEnumerateDeviceExtensionProperties(physicalDevice, pLayerName,
+-                                                            pPropertyCount, pProperties);
+-        }
+ 
+         // If MoltenVK is supported on host, we need to ensure that we include
+         // VK_MVK_moltenvk extenstion in returned properties.
+@@ -1732,6 +1778,12 @@ class VkDecoderGlobalState::Impl {
+         if (result != VK_SUCCESS) {
+             return result;
+         }
++        properties.erase(
++            std::remove_if(properties.begin(), properties.end(),
++                           [](const VkExtensionProperties& p) {
++                               return !isSupportedDeviceExtension(p.extensionName);
++                           }),
++            properties.end());
+ 
+ #if defined(__APPLE__) && defined(VK_MVK_moltenvk)
+         // Guest will check for VK_MVK_moltenvk extension for enabling AHB support
+@@ -8087,10 +8139,13 @@ class VkDecoderGlobalState::Impl {
+ 
+         for (uint32_t i = 0; i < count; ++i) {
+             auto extName = extNames[i];
+-            if (!isEmulatedDeviceExtension(extName)) {
+-                res.push_back(extName);
++            if (isEmulatedDeviceExtension(extName)) {
++                continue;
++            }
++            if (!isSupportedDeviceExtension(extName)) {
+                 continue;
+             }
++            res.push_back(extName);
+         }
+ 
+         result = enumerateDeviceExtensionProperties(vk, physicalDevice, nullptr, properties);

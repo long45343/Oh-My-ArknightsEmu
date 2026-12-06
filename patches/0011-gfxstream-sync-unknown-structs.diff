@@ -1,0 +1,165 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 766589f..3aed5a9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -82,7 +82,7 @@ else()
+     SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g3 -O3")
+ endif()
+ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+-set(CMAKE_CXX_STANDARD 17)
++set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_C_STANDARD 11)
+ 
+ if (APPLE)
+diff --git a/host/CMakeLists.txt b/host/CMakeLists.txt
+index 31a6358..e409e41 100644
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -128,7 +128,6 @@ target_compile_options(
+     PRIVATE
+     -Wall
+     -Wextra
+-    -Werror
+     -Wno-missing-field-initializers
+     -Wno-unused-parameter
+     -Wno-unused-private-field
+diff --git a/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp b/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
+index f187cb3..1fb2078 100644
+--- a/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
++++ b/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
+@@ -14,6 +14,12 @@
+ 
+ #include "host-common/opengl/NativeGpuInfo.h"
+ #include "host-common/opengl/emugl_config.h"
++// Standalone build: emulator config module is not linked.
++__attribute__((weak))
++const char* emuglConfig_get_vulkan_runtime_full_path() {
++    return "vulkan-1.dll";
++}
++
+ 
+ #include "aemu/base/StringFormat.h"
+ #include "aemu/base/containers/SmallVector.h"
+diff --git a/host/vulkan/CMakeLists.txt b/host/vulkan/CMakeLists.txt
+index 487dda9..bf1bee5 100644
+--- a/host/vulkan/CMakeLists.txt
++++ b/host/vulkan/CMakeLists.txt
+@@ -68,7 +68,6 @@ target_compile_options(gfxstream-vulkan-server
+     PRIVATE
+     -Wall
+     -Wextra
+-    -Werror
+     -Wno-missing-field-initializers
+     -Wno-unused-parameter
+     -Wno-unused-private-field
+diff --git a/host/vulkan/VkDecoderGlobalState.cpp b/host/vulkan/VkDecoderGlobalState.cpp
+index f79a06d..81b68fa 100644
+--- a/host/vulkan/VkDecoderGlobalState.cpp
++++ b/host/vulkan/VkDecoderGlobalState.cpp
+@@ -1715,14 +1715,12 @@ class VkDecoderGlobalState::Impl {
+         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
+         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
+ 
+-        bool shouldPassthrough = !m_vkEmulation->isYcbcrEmulationEnabled();
+-#if defined(__APPLE__)
+-        shouldPassthrough = shouldPassthrough && !m_vkEmulation->supportsMoltenVk();
+-#endif
+-        if (shouldPassthrough) {
+-            return vk->vkEnumerateDeviceExtensionProperties(physicalDevice, pLayerName,
+-                                                            pPropertyCount, pProperties);
+-        }
++        // LD: hide device extensions whose property structs this gfxstream build cannot marshal.
++        // Guest tools (e.g. vulkaninfo) will otherwise chain those structs into
++        // vkGetPhysicalDeviceProperties2 and crash the host decoder.
++        static const char* kUnsupportedDeviceExtensions[] = {
++            "VK_KHR_maintenance6",
++        };
+ 
+         // If MoltenVK is supported on host, we need to ensure that we include
+         // VK_MVK_moltenvk extenstion in returned properties.
+@@ -1732,6 +1730,14 @@ class VkDecoderGlobalState::Impl {
+         if (result != VK_SUCCESS) {
+             return result;
+         }
++        for (const char* unsupported : kUnsupportedDeviceExtensions) {
++            properties.erase(
++                std::remove_if(properties.begin(), properties.end(),
++                               [unsupported](const VkExtensionProperties& p) {
++                                   return strcmp(p.extensionName, unsupported) == 0;
++                               }),
++                properties.end());
++        }
+ 
+ #if defined(__APPLE__) && defined(VK_MVK_moltenvk)
+         // Guest will check for VK_MVK_moltenvk extension for enabling AHB support
+diff --git a/host/vulkan/cereal/common/goldfish_vk_marshaling.cpp b/host/vulkan/cereal/common/goldfish_vk_marshaling.cpp
+index ae05332..65b52d3 100644
+--- a/host/vulkan/cereal/common/goldfish_vk_marshaling.cpp
++++ b/host/vulkan/cereal/common/goldfish_vk_marshaling.cpp
+@@ -34,6 +34,7 @@
+ #include "goldfish_vk_marshaling.h"
+ 
+ #include <string.h>
++#include <vector>
+ 
+ #include "goldfish_vk_extension_structs.h"
+ #include "goldfish_vk_private_defs.h"
+@@ -20700,10 +20701,14 @@ void marshal_extension_struct(VulkanStream* vkStream, VkStructureType rootType,
+         }
+ #endif
+         default: {
+-            // fatal; the switch is only taken if the extension struct is known
+-            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], aborting.\n", __func__,
++            // LD: layout missing in generated code; zero-fill payload to keep stream in sync.
++            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], zero-filling.\n", __func__,
+                     string_VkStructureType(VkStructureType(structType)), structType);
+-            abort();
++            if (currExtSize > sizeof(VkStructureType)) {
++                size_t pad = currExtSize - sizeof(VkStructureType);
++                const std::vector<uint8_t> zeros(pad, 0);
++                vkStream->write(zeros.data(), pad);
++            }
+         }
+     }
+ }
+@@ -22095,10 +22100,15 @@ void unmarshal_extension_struct(VulkanStream* vkStream, VkStructureType rootType
+         }
+ #endif
+         default: {
+-            // fatal; the switch is only taken if the extension struct is known
+-            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], aborting.\n", __func__,
++            // LD: layout missing in generated code; skip payload to keep stream in sync.
++            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], skipping.\n", __func__,
+                     string_VkStructureType(VkStructureType(structType)), structType);
+-            abort();
++            if (currExtSize > sizeof(VkStructureType)) {
++                size_t pad = currExtSize - sizeof(VkStructureType);
++                std::vector<uint8_t> sink(pad);
++                vkStream->read(sink.data(), pad);
++                memset((uint8_t*)structExtension_out + sizeof(VkStructureType), 0, pad);
++            }
+         }
+     }
+ }
+diff --git a/host/vulkan/cereal/common/goldfish_vk_reserved_marshaling.cpp b/host/vulkan/cereal/common/goldfish_vk_reserved_marshaling.cpp
+index 7488575..d6bf7b4 100644
+--- a/host/vulkan/cereal/common/goldfish_vk_reserved_marshaling.cpp
++++ b/host/vulkan/cereal/common/goldfish_vk_reserved_marshaling.cpp
+@@ -16432,10 +16432,14 @@ void reservedunmarshal_extension_struct(VulkanStream* vkStream, VkStructureType
+         }
+ #endif
+         default: {
+-            // fatal; the switch is only taken if the extension struct is known
+-            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], aborting.\n", __func__,
++            // LD: layout missing in generated code; skip payload to keep stream in sync.
++            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], skipping.\n", __func__,
+                     string_VkStructureType(VkStructureType(structType)), structType);
+-            abort();
++            if (currExtSize > sizeof(VkStructureType)) {
++                size_t pad = currExtSize - sizeof(VkStructureType);
++                memset((uint8_t*)structExtension_out + sizeof(VkStructureType), 0, pad);
++                *ptr += pad;
++            }
+         }
+     }
+ }

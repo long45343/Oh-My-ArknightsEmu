@@ -1,0 +1,15 @@
+diff --git a/devices/src/virtio/gpu/virtio_gpu.rs b/devices/src/virtio/gpu/virtio_gpu.rs
+index ed918c4..64fc40b 100644
+--- a/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -815,7 +815,10 @@ impl VirtioGpu {
+         #[cfg(windows)]
+         match self.rutabaga.resource_flush(resource_id) {
+             Ok(_) => return Ok(OkNoData),
++            // 2D 资源不登记在 rutabaga 中，flush 会返回 InvalidResourceId；
++            // 这属于正常情况，应继续走下面的 2D scanout 刷新路径。
+             Err(RutabagaError::MagmaGpuError(RutabagaUnsupported)) => {}
++            Err(RutabagaError::InvalidResourceId) => {}
+             Err(e) => return Err(ErrRutabaga(e)),
+         }
+ 

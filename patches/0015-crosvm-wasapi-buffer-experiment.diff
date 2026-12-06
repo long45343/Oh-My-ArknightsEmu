@@ -1,0 +1,118 @@
+diff --git a/src/crosvm/win_audio/src/win_audio_impl/async_stream.rs b/src/crosvm/win_audio/src/win_audio_impl/async_stream.rs
+index 412e47e..b29271f 100644
+--- a/src/crosvm/win_audio/src/win_audio_impl/async_stream.rs
++++ b/src/crosvm/win_audio/src/win_audio_impl/async_stream.rs
+@@ -289,20 +289,55 @@ impl AsyncBufferCommit for DeviceRendererWrapper {
+                     return;
+                 }
+ 
+-                if let Some(next_period) = playback_resampler_buffer.get_next_period() {
++                // LongAndroidEmu: guest 的音频周期可能远大于一个 Windows 引擎周期
++                // （A17 实测 HAL 周期 85ms，而引擎周期约 10ms）。一次 commit 必须把 ring 里
++                // 放得下的整周期全部写进 WASAPI，否则每个 guest 周期之间都会欠载。
++                let mut win_buffer_pending = false;
++                let mut periods_written = 0usize;
++                loop {
+                     if device_renderer.win_buffer.is_null() {
+-                        error!("AsyncBufferCommit: win_buffer is null");
+-                        return;
++                        match device_renderer.enough_available_frames() {
++                            Ok(true) => {}
++                            Ok(false) => {
++                                // WASAPI 缓冲已满：ring 里可能还有数据，留到下次 commit。
++                                win_buffer_pending = true;
++                                break;
++                            }
++                            Err(e) => {
++                                error!("AsyncBufferCommit: GetCurrentPadding failed: {e:?}");
++                                break;
++                            }
++                        }
++                        if let Err(e) = device_renderer.get_buffer() {
++                            error!("AsyncBufferCommit: GetBuffer failed: {e:?}");
++                            break;
++                        }
++                    }
++                    match playback_resampler_buffer.get_next_period() {
++                        Some(next_period) => {
++                            Self::write_slice_to_wasapi_buffer_and_release_buffer(
++                                device_renderer,
++                                next_period,
++                            );
++                            // ReleaseBuffer 之后这个指针就失效了，下一轮必须重新 GetBuffer。
++                            device_renderer.win_buffer = std::ptr::null_mut();
++                            periods_written += 1;
++                        }
++                        None => break,
++                    }
++                }
++                device_renderer.should_get_next_win_buffer = win_buffer_pending;
++                // TEMP 诊断：确认一次 guest commit 实际写入了多少个引擎周期。
++                {
++                    static AUDIO_COMMITS: std::sync::atomic::AtomicUsize =
++                        std::sync::atomic::AtomicUsize::new(0);
++                    let n = AUDIO_COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    if n % 20 == 0 {
++                        base::info!(
++                            "[AUDIODBG] commit#{} in_frames={} periods_written={} pending={}",
++                            n, nframes, periods_written, win_buffer_pending
++                        );
+                     }
+-                    Self::write_slice_to_wasapi_buffer_and_release_buffer(
+-                        device_renderer,
+-                        next_period,
+-                    );
+-                    device_renderer.should_get_next_win_buffer = true;
+-                } else {
+-                    // Don't call WASAPI's `GetBuffer` because the resampler didn't have enough
+-                    // audio samples write a full period in the Windows endpoint buffer.
+-                    device_renderer.should_get_next_win_buffer = false;
+                 }
+             }
+             // For the `Noop` case, we can just drop the incoming audio samples.
+diff --git a/src/crosvm/win_audio/src/win_audio_impl/mod.rs b/src/crosvm/win_audio/src/win_audio_impl/mod.rs
+index d56f3c1..1d58d48 100644
+--- a/src/crosvm/win_audio/src/win_audio_impl/mod.rs
++++ b/src/crosvm/win_audio/src/win_audio_impl/mod.rs
+@@ -99,6 +99,12 @@ const S_SKIPPED_COINIT: i32 = 2;
+ 
+ const ACTIVATE_AUDIO_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+ 
++// LongAndroidEmu: guest 的音频周期可能远大于 Windows 引擎周期。A17 的 Android 音频 HAL
++// 实测是 4096 帧 @48kHz（≈85ms），而共享模式默认缓冲只有 20~30ms，导致每个 guest 周期
++// 之间必然欠载（听感"一顿一顿"）。这里显式申请 200ms，让一次 commit 灌入的大块数据能被
++// 引擎匀速消费完。hnsPeriodicity 在共享模式下必须保持 0。
++const PLAYBACK_BUFFER_DURATION_100NS: i64 = 200 * 10_000;
++
+ pub struct WinAudio {
+     pub cached_playback_buffer_stream:
+         Option<(Arc<Mutex<Box<dyn PlaybackBufferStream>>>, AudioSharedFormat)>,
+@@ -617,7 +623,7 @@ impl DeviceRenderer {
+                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                     | AUDCLNT_SESSIONFLAGS_DISPLAY_HIDEWHENEXPIRED
+                     | AUDCLNT_SESSIONFLAGS_EXPIREWHENUNOWNED,
+-                0, /* hnsBufferDuration */
++                PLAYBACK_BUFFER_DURATION_100NS, /* hnsBufferDuration */
+                 0, /* hnsPeriodicity */
+                 format.as_ptr(),
+                 match res {
+@@ -1192,7 +1198,7 @@ impl DeviceCapturer {
+                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                     | AUDCLNT_SESSIONFLAGS_DISPLAY_HIDEWHENEXPIRED
+                     | AUDCLNT_SESSIONFLAGS_EXPIREWHENUNOWNED,
+-                0, /* hnsBufferDuration */
++                PLAYBACK_BUFFER_DURATION_100NS, /* hnsBufferDuration */
+                 0, /* hnsPeriodicity */
+                 format.as_ptr(),
+                 null_mut(),
+@@ -1711,6 +1717,10 @@ fn check_endpoint_buffer_size(
+         "Audio Client GetBufferSize() failed."
+     )?;
+ 
++    base::info!(
++        "[AUDIODBG] endpoint buffer_frame_count={} engine_period_frames={}",
++        audio_client_buffer_frame_count, shared_audio_engine_period_in_frames
++    );
+     if audio_client_buffer_frame_count < shared_audio_engine_period_in_frames as u32 {
+         warn!(
+             "The Windows audio engine period size in frames: {} /
