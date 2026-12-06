@@ -1,0 +1,1090 @@
+// Copyright 2017 The ChromiumOS Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
+use std::ops::RangeInclusive;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::path::PathBuf;
+use std::str;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+#[cfg(feature = "virtio_wl")]
+use anyhow::anyhow;
+use anyhow::bail;
+use anyhow::Context;
+use anyhow::Result;
+use arch::VirtioDeviceStub;
+use base::*;
+use device_virtio_block::DiskOption;
+#[cfg(feature = "net")]
+use device_virtio_net::create_tap_for_net_device;
+#[cfg(feature = "net")]
+use device_virtio_net::NetBackend;
+#[cfg(feature = "net")]
+use device_virtio_net::NetParameters;
+use device_virtio_vsock::VsockConfig;
+use devices::serial_device::SerialParameters;
+use devices::vfio::VfioContainerManager;
+use devices::virtio;
+#[cfg(any(feature = "video-decoder", feature = "video-encoder"))]
+use devices::virtio::device_constants::video::VideoBackendType;
+#[cfg(any(feature = "video-decoder", feature = "video-encoder"))]
+use devices::virtio::device_constants::video::VideoDeviceType;
+use devices::virtio::ipc_memory_mapper::create_ipc_mapper;
+use devices::virtio::ipc_memory_mapper::CreateIpcMapperRet;
+use devices::virtio::memory_mapper::BasicMemoryMapper;
+use devices::virtio::memory_mapper::MemoryMapperTrait;
+#[cfg(feature = "pvclock")]
+use devices::virtio::pvclock::PvClock;
+use devices::virtio::vfio_wrapper::VfioWrapper;
+use devices::virtio::vhost_user_backend::VhostUserDeviceBuilder;
+use devices::virtio::vhost_user_backend::VhostUserVsockDevice;
+use devices::virtio::VhostUserFrontend;
+use devices::virtio::VirtioDevice;
+use devices::virtio::VirtioDeviceType;
+use devices::BusDeviceObj;
+use devices::IommuDevType;
+use devices::PciAddress;
+use devices::PciDevice;
+use devices::VfioDevice;
+use devices::VfioDeviceType;
+use devices::VfioPciDevice;
+use devices::VfioPlatformDevice;
+use hypervisor::ProtectionType;
+use hypervisor::Vm;
+use jail::*;
+use minijail::Minijail;
+use resources::SystemAllocator;
+use sync::Mutex;
+use vm_control::api::VmMemoryClient;
+use vm_control::AnyControlTube;
+
+use crate::crosvm::config::VhostUserFrontendOption;
+
+/// Tubes that service requests from devices.
+///
+/// Only includes those that happen to be handled together in the main `WaitContext` loop.
+pub enum TaggedControlTube {
+    /// Receives `DeviceControlRequest`.
+    Device(Tube),
+    /// Receives `FsMappingRequest`.
+    Fs(Tube),
+    /// Receives `VmRequest`.
+    Vm(Tube),
+    /// Receives `VmMemoryMappingRequest`.
+    VmMsync(Tube),
+}
+
+impl AsRef<Tube> for TaggedControlTube {
+    fn as_ref(&self) -> &Tube {
+        use self::TaggedControlTube::*;
+        match &self {
+            Device(tube) | Fs(tube) | Vm(tube) | VmMsync(tube) => tube,
+        }
+    }
+}
+
+impl AsRawDescriptor for TaggedControlTube {
+    fn as_raw_descriptor(&self) -> RawDescriptor {
+        self.as_ref().as_raw_descriptor()
+    }
+}
+
+impl ReadNotifier for TaggedControlTube {
+    fn get_read_notifier(&self) -> &dyn AsRawDescriptor {
+        self.as_ref().get_read_notifier()
+    }
+}
+
+/// Tubes that service `VmMemoryRequest` requests from devices.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct VmMemoryTube {
+    pub tube: Tube,
+    /// See devices::virtio::VirtioDevice.expose_shared_memory_region_with_viommu
+    pub expose_with_viommu: bool,
+    /// Whether the other end of the tube is in another separate process.
+    pub remote_peer: bool,
+}
+
+impl AsRef<Tube> for VmMemoryTube {
+    fn as_ref(&self) -> &Tube {
+        &self.tube
+    }
+}
+
+impl AsRawDescriptor for VmMemoryTube {
+    fn as_raw_descriptor(&self) -> RawDescriptor {
+        self.as_ref().as_raw_descriptor()
+    }
+}
+
+impl ReadNotifier for VmMemoryTube {
+    fn get_read_notifier(&self) -> &dyn AsRawDescriptor {
+        self.as_ref().get_read_notifier()
+    }
+}
+
+pub trait IntoUnixStream {
+    fn into_unix_stream(self) -> Result<UnixStream>;
+}
+
+impl IntoUnixStream for &Path {
+    fn into_unix_stream(self) -> Result<UnixStream> {
+        if let Some(fd) = safe_descriptor_from_path(self)
+            .with_context(|| format!("failed to open event device '{}'", self.display()))?
+        {
+            Ok(fd.into())
+        } else {
+            UnixStream::connect(self)
+                .with_context(|| format!("failed to open event device '{}'", self.display()))
+        }
+    }
+}
+
+impl IntoUnixStream for &PathBuf {
+    fn into_unix_stream(self) -> Result<UnixStream> {
+        self.as_path().into_unix_stream()
+    }
+}
+
+impl IntoUnixStream for UnixStream {
+    fn into_unix_stream(self) -> Result<UnixStream> {
+        Ok(self)
+    }
+}
+
+pub type DeviceResult<T = VirtioDeviceStub> = Result<T>;
+
+/// A trait for spawning vhost-user device instances and jails from their configuration structure.
+// TODO: This isn't used for regular virtio devices anymore. Rename to VhostUserDeviceBuilder. Or,
+// dissolve it. There are too many different vhost-user builder traits.
+pub trait VirtioDeviceBuilder: Sized {
+    /// Base name of the device, as it will appear in logs.
+    const NAME: &'static str;
+
+    /// Create a device suitable for being run as a vhost-user instance.
+    fn create_vhost_user_device(
+        self,
+        _keep_rds: &mut Vec<RawDescriptor>,
+    ) -> anyhow::Result<Box<dyn VhostUserDeviceBuilder>>;
+
+    /// Create a jail that is suitable to run a device.
+    ///
+    /// The default implementation creates a simple jail with a seccomp policy derived from the
+    /// base name of the device.
+    fn create_jail(
+        &self,
+        jail_config: Option<&JailConfig>,
+        virtio_transport: VirtioDeviceType,
+    ) -> anyhow::Result<Option<Minijail>> {
+        simple_jail(
+            jail_config,
+            &virtio_transport.seccomp_policy_file(Self::NAME),
+        )
+    }
+}
+
+/// A one-shot configuration structure for implementing `VirtioDeviceBuilder`. We cannot do it on
+/// `DiskOption` directly because disk devices can be passed an optional control tube.
+pub struct DiskConfig<'a> {
+    /// Options for disk creation.
+    disk: &'a DiskOption,
+    /// Optional control tube for the device.
+    device_tube: Option<Tube>,
+}
+
+impl<'a> DiskConfig<'a> {
+    pub fn new(disk: &'a DiskOption, device_tube: Option<Tube>) -> Self {
+        Self { disk, device_tube }
+    }
+}
+
+impl VirtioDeviceBuilder for DiskConfig<'_> {
+    const NAME: &'static str = "block";
+
+    fn create_vhost_user_device(
+        self,
+        keep_rds: &mut Vec<RawDescriptor>,
+    ) -> anyhow::Result<Box<dyn VhostUserDeviceBuilder>> {
+        let disk = self.disk;
+        let disk_image = disk.open()?;
+        let base_features = virtio::base_features(ProtectionType::Unprotected);
+
+        let block = Box::new(
+            device_virtio_block::BlockAsync::new(
+                base_features,
+                disk_image,
+                disk,
+                self.device_tube,
+                None,
+                None,
+            )
+            .context("failed to create block device")?,
+        );
+        keep_rds.extend(block.keep_rds());
+
+        Ok(block)
+    }
+}
+
+fn vhost_user_connection(
+    path: &Path,
+    connect_timeout_ms: Option<u64>,
+) -> Result<vmm_vhost::Connection> {
+    let deadline = connect_timeout_ms.map(|t| Instant::now() + Duration::from_millis(t));
+    let mut first = true;
+    loop {
+        match UnixStream::connect(path) {
+            Ok(sock) => {
+                let connection = sock
+                    .try_into()
+                    .context("failed to construct Connection from UnixStream")?;
+                return Ok(connection);
+            }
+            Err(e) => {
+                // ConnectionRefused => Might be a stale file the backend hasn't deleted yet.
+                // NotFound => Might be the backend hasn't bound the socket yet.
+                if e.kind() == ErrorKind::ConnectionRefused || e.kind() == ErrorKind::NotFound {
+                    if let Some(deadline) = deadline {
+                        if first {
+                            first = false;
+                            warn!(
+                                "vhost-user socket path {} not available. retrying up to {} ms",
+                                path.display(),
+                                connect_timeout_ms.unwrap()
+                            );
+                        }
+                        if Instant::now() > deadline {
+                            anyhow::bail!(
+                                "timeout waiting for vhost-user socket path {}: final error: {e:#}",
+                                path.display()
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                }
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to connect to vhost-user socket path {}",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
+pub fn create_vhost_user_frontend(
+    protection_type: ProtectionType,
+    opt: &VhostUserFrontendOption,
+    connect_timeout_ms: Option<u64>,
+    vm_evt_wrtube: base::SendTube,
+) -> DeviceResult {
+    let connection = if let Some(socket_fd) = safe_descriptor_from_path(&opt.socket)? {
+        socket_fd
+            .try_into()
+            .context("failed to create vhost-user connection from fd")?
+    } else {
+        vhost_user_connection(&opt.socket, connect_timeout_ms)?
+    };
+    let dev = VhostUserFrontend::new(
+        opt.type_,
+        virtio::base_features(protection_type),
+        connection,
+        vm_evt_wrtube,
+        opt.max_queue_size,
+        opt.pci_address,
+        /* is_remote_backend= */ true,
+    )
+    .context("failed to set up vhost-user frontend")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        // no sandbox here because virtqueue handling is exported to a different process.
+        jail: None,
+    })
+}
+
+pub fn create_single_touch_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    single_touch_socket: T,
+    width: u32,
+    height: u32,
+    name: Option<&str>,
+    idx: u32,
+) -> DeviceResult {
+    let socket = single_touch_socket
+        .into_unix_stream()
+        .context("failed configuring virtio single touch")?;
+
+    let dev = virtio::input::new_single_touch(
+        idx,
+        socket,
+        width,
+        height,
+        name,
+        virtio::base_features(protection_type),
+    )
+    .context("failed to set up input device")?;
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+pub fn create_multi_touch_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    multi_touch_socket: T,
+    width: u32,
+    height: u32,
+    name: Option<&str>,
+    idx: u32,
+) -> DeviceResult {
+    let socket = multi_touch_socket
+        .into_unix_stream()
+        .context("failed configuring virtio multi touch")?;
+
+    let dev = virtio::input::new_multi_touch(
+        idx,
+        socket,
+        width,
+        height,
+        name,
+        virtio::base_features(protection_type),
+    )
+    .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+pub fn create_trackpad_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    trackpad_socket: T,
+    width: u32,
+    height: u32,
+    name: Option<&str>,
+    idx: u32,
+) -> DeviceResult {
+    let socket = trackpad_socket
+        .into_unix_stream()
+        .context("failed configuring virtio trackpad")?;
+
+    let dev = virtio::input::new_trackpad(
+        idx,
+        socket,
+        width,
+        height,
+        name,
+        virtio::base_features(protection_type),
+    )
+    .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+pub fn create_multitouch_trackpad_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    trackpad_socket: T,
+    width: u32,
+    height: u32,
+    name: Option<&str>,
+    idx: u32,
+) -> DeviceResult {
+    let socket = trackpad_socket
+        .into_unix_stream()
+        .context("failed configuring virtio trackpad")?;
+
+    let dev = virtio::input::new_multitouch_trackpad(
+        idx,
+        socket,
+        width,
+        height,
+        name,
+        virtio::base_features(protection_type),
+    )
+    .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+pub fn create_mouse_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    mouse_socket: T,
+    idx: u32,
+) -> DeviceResult {
+    let socket = mouse_socket
+        .into_unix_stream()
+        .context("failed configuring virtio mouse")?;
+
+    let dev = virtio::input::new_mouse(idx, socket, virtio::base_features(protection_type))
+        .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+pub fn create_keyboard_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    keyboard_socket: T,
+    idx: u32,
+) -> DeviceResult {
+    let socket = keyboard_socket
+        .into_unix_stream()
+        .context("failed configuring virtio keyboard")?;
+
+    let dev = virtio::input::new_keyboard(idx, socket, virtio::base_features(protection_type))
+        .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+pub fn create_switches_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    switches_socket: T,
+    idx: u32,
+) -> DeviceResult {
+    let socket = switches_socket
+        .into_unix_stream()
+        .context("failed configuring virtio switches")?;
+
+    let dev = virtio::input::new_switches(idx, socket, virtio::base_features(protection_type))
+        .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+pub fn create_rotary_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    rotary_socket: T,
+    idx: u32,
+) -> DeviceResult {
+    let socket = rotary_socket
+        .into_unix_stream()
+        .context("failed configuring virtio rotary")?;
+
+    let dev = virtio::input::new_rotary(idx, socket, virtio::base_features(protection_type))
+        .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+pub fn create_vinput_device(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    dev_path: &Path,
+) -> DeviceResult {
+    let dev_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dev_path)
+        .with_context(|| format!("failed to open vinput device {}", dev_path.display()))?;
+
+    let dev = virtio::input::new_evdev(dev_file, virtio::base_features(protection_type))
+        .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+pub fn create_custom_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    custom_device_socket: T,
+    idx: u32,
+    input_config_path: PathBuf,
+) -> DeviceResult {
+    let socket = custom_device_socket
+        .into_unix_stream()
+        .context("failed configuring custom virtio input device")?;
+
+    let dev = virtio::input::new_custom(
+        idx,
+        socket,
+        input_config_path,
+        virtio::base_features(protection_type),
+    )
+    .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+#[cfg(feature = "balloon")]
+pub fn create_balloon_device(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    tube: Tube,
+    inflate_tube: Option<Tube>,
+    init_balloon_size: u64,
+    vm_memory_client: VmMemoryClient,
+    enabled_features: u64,
+    #[cfg(feature = "registered_events")] registered_evt_q: Option<SendTube>,
+    ws_num_bins: u8,
+) -> DeviceResult {
+    let dev = virtio::Balloon::new(
+        virtio::base_features(protection_type),
+        tube,
+        vm_memory_client,
+        inflate_tube,
+        init_balloon_size,
+        enabled_features,
+        #[cfg(feature = "registered_events")]
+        registered_evt_q,
+        ws_num_bins,
+    )
+    .context("failed to create balloon")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "balloon_device")?,
+    })
+}
+
+#[cfg(feature = "pvclock")]
+pub fn create_pvclock_device(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    tsc_frequency: u64,
+    suspend_tube: Tube,
+) -> DeviceResult {
+    let dev = PvClock::new(
+        virtio::base_features(protection_type),
+        tsc_frequency,
+        suspend_tube,
+    );
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "pvclock_device")?,
+    })
+}
+
+#[cfg(feature = "net")]
+impl VirtioDeviceBuilder for &NetParameters {
+    const NAME: &'static str = "net";
+
+    fn create_jail(
+        &self,
+        jail_config: Option<&JailConfig>,
+        virtio_transport: VirtioDeviceType,
+    ) -> anyhow::Result<Option<Minijail>> {
+        let policy = if self.vhost_net.is_some() {
+            "vhost_net"
+        } else {
+            "net"
+        };
+        simple_jail(jail_config, &virtio_transport.seccomp_policy_file(policy))
+    }
+
+    fn create_vhost_user_device(
+        self,
+        keep_rds: &mut Vec<RawDescriptor>,
+    ) -> anyhow::Result<Box<dyn VhostUserDeviceBuilder>> {
+        let vq_pairs = self.vq_pairs.unwrap_or(1);
+        let multi_vq = vq_pairs > 1 && self.vhost_net.is_none();
+        let (tap, _mac) = create_tap_for_net_device(&self.mode, multi_vq)?;
+
+        let backend = NetBackend::new(tap, self.mrg_rxbuf)?;
+
+        keep_rds.extend(backend.as_raw_descriptors());
+
+        Ok(Box::new(backend))
+    }
+}
+
+#[cfg(feature = "virtio_wl")]
+pub fn create_wayland_device(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    wayland_socket_paths: &BTreeMap<String, PathBuf>,
+    resource_bridge: Option<Tube>,
+) -> DeviceResult {
+    let wayland_socket_dirs = wayland_socket_paths
+        .values()
+        .map(|path| path.parent())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| anyhow!("wayland socket path has no parent or file name"))?;
+
+    let features = virtio::base_features(protection_type);
+    let dev = virtio::Wl::new(features, wayland_socket_paths.clone(), resource_bridge)
+        .context("failed to create wayland device")?;
+
+    let jail = if let Some(jail_config) = jail_config {
+        let mut config = SandboxConfig::new(jail_config, "wl_device");
+        config.bind_mounts = true;
+        let mut jail = create_gpu_minijail(
+            &jail_config.pivot_root,
+            &config,
+            /* render_node_only= */ false,
+            /* snapshot_scratch_path= */ None,
+        )?;
+        // Bind mount the wayland socket's directory into jail's root. This is necessary since
+        // each new wayland context must open() the socket. If the wayland socket is ever
+        // destroyed and remade in the same host directory, new connections will be possible
+        // without restarting the wayland device.
+        for dir in &wayland_socket_dirs {
+            jail.mount(dir, dir, "", (libc::MS_BIND | libc::MS_REC) as usize)?;
+        }
+
+        Some(jail)
+    } else {
+        None
+    };
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail,
+    })
+}
+
+#[cfg(any(feature = "video-decoder", feature = "video-encoder"))]
+fn create_video_device_jail(
+    backend: VideoBackendType,
+    jail_config: &JailConfig,
+    typ: VideoDeviceType,
+) -> Result<Minijail> {
+    match typ {
+        #[cfg(feature = "video-decoder")]
+        VideoDeviceType::Decoder => {}
+        #[cfg(feature = "video-encoder")]
+        VideoDeviceType::Encoder => {}
+        #[cfg(any(not(feature = "video-decoder"), not(feature = "video-encoder")))]
+        // `typ` is always a VideoDeviceType enabled
+        device_type => unreachable!("Not compiled with {:?} enabled", device_type),
+    };
+    let mut config = SandboxConfig::new(jail_config, "video_device");
+    config.bind_mounts = true;
+    let mut jail =
+        create_sandbox_minijail(&jail_config.pivot_root, MAX_OPEN_FILES_DEFAULT, &config)?;
+
+    let need_drm_device = match backend {
+        #[cfg(any(feature = "libvda", feature = "libvda-stub"))]
+        VideoBackendType::Libvda => true,
+        #[cfg(any(feature = "libvda", feature = "libvda-stub"))]
+        VideoBackendType::LibvdaVd => true,
+        #[cfg(feature = "vaapi")]
+        VideoBackendType::Vaapi => true,
+        #[cfg(feature = "ffmpeg")]
+        VideoBackendType::Ffmpeg => false,
+    };
+
+    if need_drm_device {
+        jail_mount_bind_drm(&mut jail, /* render_node_only= */ true)?;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Device nodes used by libdrm through minigbm in libvda on AMD devices.
+        let sys_dev_char_path = Path::new("/sys/dev/char");
+        jail.mount_bind(sys_dev_char_path, sys_dev_char_path, false)?;
+        let sys_devices_path = Path::new("/sys/devices");
+        jail.mount_bind(sys_devices_path, sys_devices_path, false)?;
+
+        // Required for loading dri or vulkan libraries loaded by minigbm on AMD devices.
+        jail_mount_bind_if_exists(&mut jail, &["/usr/lib64", "/usr/lib", "/usr/share/vulkan"])?;
+    }
+
+    // Device nodes required by libchrome which establishes Mojo connection in libvda.
+    let dev_urandom_path = Path::new("/dev/urandom");
+    jail.mount_bind(dev_urandom_path, dev_urandom_path, false)?;
+    let system_bus_socket_path = Path::new("/run/dbus/system_bus_socket");
+    jail.mount_bind(system_bus_socket_path, system_bus_socket_path, true)?;
+
+    Ok(jail)
+}
+
+#[cfg(any(feature = "video-decoder", feature = "video-encoder"))]
+pub fn create_video_device(
+    backend: VideoBackendType,
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    typ: VideoDeviceType,
+    resource_bridge: Tube,
+) -> DeviceResult {
+    let jail = if let Some(jail_config) = jail_config {
+        Some(create_video_device_jail(backend, jail_config, typ)?)
+    } else {
+        None
+    };
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(devices::virtio::VideoDevice::new(
+            virtio::base_features(protection_type),
+            typ,
+            backend,
+            Some(resource_bridge),
+        )),
+        jail,
+    })
+}
+
+#[cfg(any(feature = "video-decoder", feature = "video-encoder"))]
+pub fn register_video_device(
+    backend: VideoBackendType,
+    devs: &mut Vec<(&'static str, VirtioDeviceStub)>,
+    video_tube: Tube,
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    typ: VideoDeviceType,
+) -> Result<()> {
+    devs.push((
+        "video",
+        create_video_device(backend, protection_type, jail_config, typ, video_tube)?,
+    ));
+    Ok(())
+}
+
+#[cfg(feature = "media")]
+pub fn create_simple_media_device(protection_type: ProtectionType) -> DeviceResult {
+    use devices::virtio::media::create_virtio_media_simple_capture_device;
+
+    let features = virtio::base_features(protection_type);
+    let dev = create_virtio_media_simple_capture_device(features);
+
+    Ok(VirtioDeviceStub { dev, jail: None })
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(feature = "media")]
+pub fn create_v4l2_device<P: AsRef<Path>>(
+    protection_type: ProtectionType,
+    path: P,
+) -> DeviceResult {
+    use devices::virtio::media::create_virtio_media_v4l2_proxy_device;
+
+    let features = virtio::base_features(protection_type);
+    let dev = create_virtio_media_v4l2_proxy_device(features, path)?;
+
+    Ok(VirtioDeviceStub { dev, jail: None })
+}
+
+#[cfg(all(feature = "media", feature = "video-decoder"))]
+pub fn create_virtio_media_adapter(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    tube: Tube,
+    backend: VideoBackendType,
+) -> DeviceResult {
+    use devices::virtio::media::create_virtio_media_decoder_adapter_device;
+
+    let jail = if let Some(jail_config) = jail_config {
+        Some(create_video_device_jail(
+            backend,
+            jail_config,
+            VideoDeviceType::Decoder,
+        )?)
+    } else {
+        None
+    };
+
+    let features = virtio::base_features(protection_type);
+    let dev = create_virtio_media_decoder_adapter_device(features, tube, backend)?;
+
+    Ok(VirtioDeviceStub { dev, jail })
+}
+
+impl VirtioDeviceBuilder for &VsockConfig {
+    const NAME: &'static str = "vhost_vsock";
+
+    fn create_vhost_user_device(
+        self,
+        keep_rds: &mut Vec<RawDescriptor>,
+    ) -> anyhow::Result<Box<dyn VhostUserDeviceBuilder>> {
+        if self.max_queue_sizes.is_some() {
+            bail!("vhost-user vsock doesn't support max-queue-sizes option");
+        }
+
+        let vsock_device = VhostUserVsockDevice::new(self.cid, &self.vhost_device)?;
+
+        keep_rds.push(vsock_device.as_raw_descriptor());
+
+        Ok(Box::new(vsock_device))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn create_vhost_scmi_device(
+    protected_vm: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    vhost_scmi_dev_path: PathBuf,
+) -> DeviceResult {
+    let features = virtio::base_features(protected_vm);
+
+    let dev = virtio::vhost::Scmi::new(&vhost_scmi_dev_path, features)
+        .context("failed to set up vhost scmi device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "vhost_scmi_device")?,
+    })
+}
+
+pub fn create_iommu_device(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    iova_max_addr: u64,
+    endpoints: BTreeMap<u32, Arc<Mutex<Box<dyn MemoryMapperTrait>>>>,
+    hp_endpoints_ranges: Vec<RangeInclusive<u32>>,
+    translate_response_senders: Option<BTreeMap<u32, Tube>>,
+    translate_request_rx: Option<Tube>,
+    iommu_device_tube: Tube,
+) -> DeviceResult {
+    let dev = virtio::Iommu::new(
+        virtio::base_features(protection_type),
+        endpoints,
+        iova_max_addr,
+        hp_endpoints_ranges,
+        translate_response_senders,
+        translate_request_rx,
+        Some(iommu_device_tube),
+    )
+    .context("failed to create IOMMU device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "iommu_device")?,
+    })
+}
+
+/// For creating console virtio devices.
+impl VirtioDeviceBuilder for &SerialParameters {
+    const NAME: &'static str = "serial";
+
+    fn create_vhost_user_device(
+        self,
+        keep_rds: &mut Vec<RawDescriptor>,
+    ) -> anyhow::Result<Box<dyn VhostUserDeviceBuilder>> {
+        Ok(Box::new(
+            device_virtio_console::vhost_user::create_vu_console_device(self, keep_rds)?,
+        ))
+    }
+
+    fn create_jail(
+        &self,
+        jail_config: Option<&JailConfig>,
+        virtio_transport: VirtioDeviceType,
+    ) -> anyhow::Result<Option<Minijail>> {
+        if let Some(jail_config) = jail_config {
+            device_virtio_console::create_jail(
+                self,
+                jail_config,
+                virtio_transport.seccomp_policy_file("serial").as_str(),
+            )
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(feature = "audio")]
+pub fn create_sound_device(
+    path: &Path,
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+) -> DeviceResult {
+    let dev = device_virtio_snd::new_sound(path, virtio::base_features(protection_type))
+        .context("failed to create sound device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "vios_audio_device")?,
+    })
+}
+
+#[allow(clippy::large_enum_variant)]
+pub enum VfioDeviceVariant {
+    Pci(VfioPciDevice),
+    Platform(VfioPlatformDevice),
+}
+
+pub fn create_vfio_device(
+    jail_config: Option<&JailConfig>,
+    vm: &dyn Vm,
+    resources: &mut SystemAllocator,
+    add_control_tube: &mut impl FnMut(AnyControlTube),
+    vfio_path: &Path,
+    hotplug: bool,
+    hotplug_bus: Option<u8>,
+    guest_address: Option<PciAddress>,
+    coiommu_endpoints: Option<&mut Vec<u16>>,
+    iommu_dev: IommuDevType,
+    dt_symbol: Option<String>,
+    vfio_container_manager: &mut VfioContainerManager,
+) -> DeviceResult<(VfioDeviceVariant, Option<Minijail>, Option<VfioWrapper>)> {
+    let vfio_container = vfio_container_manager
+        .get_container(iommu_dev, Some(vfio_path))
+        .context("failed to get vfio container")?;
+
+    let (vfio_host_tube_mem, vfio_device_tube_mem) =
+        Tube::pair().context("failed to create tube")?;
+    add_control_tube(AnyControlTube::VmMemoryTube {
+        tube: vfio_host_tube_mem,
+        expose_with_viommu: false,
+        remote_peer: jail_config.is_some(),
+    });
+
+    let (vfio_host_tube_vm, vfio_device_tube_vm) = Tube::pair().context("failed to create tube")?;
+    add_control_tube(AnyControlTube::Device(vfio_host_tube_vm));
+
+    let vfio_device =
+        VfioDevice::new_passthrough(&vfio_path, vm, vfio_container.clone(), iommu_dev, dt_symbol)
+            .context("failed to create vfio device")?;
+
+    match vfio_device.device_type() {
+        VfioDeviceType::Pci => {
+            let (vfio_host_tube_msi, vfio_device_tube_msi) =
+                Tube::pair().context("failed to create tube")?;
+            add_control_tube(AnyControlTube::IrqTube(vfio_host_tube_msi));
+
+            let (vfio_host_tube_msix, vfio_device_tube_msix) =
+                Tube::pair().context("failed to create tube")?;
+            add_control_tube(AnyControlTube::IrqTube(vfio_host_tube_msix));
+
+            let mut vfio_pci_device = VfioPciDevice::new(
+                vfio_path,
+                vfio_device,
+                hotplug,
+                hotplug_bus,
+                guest_address,
+                vfio_device_tube_msi,
+                vfio_device_tube_msix,
+                VmMemoryClient::new(vfio_device_tube_mem),
+                vfio_device_tube_vm,
+            )?;
+            // early reservation for pass-through PCI devices.
+            let endpoint_addr = vfio_pci_device
+                .allocate_address(resources)
+                .context("failed to allocate resources early for vfio pci dev")?;
+
+            let viommu_mapper = match iommu_dev {
+                IommuDevType::NoIommu | IommuDevType::PkvmPviommu => None,
+                IommuDevType::VirtioIommu => {
+                    Some(VfioWrapper::new(vfio_container, vm.get_memory().clone()))
+                }
+                IommuDevType::CoIommu => {
+                    if let Some(endpoints) = coiommu_endpoints {
+                        endpoints.push(endpoint_addr.to_u32() as u16);
+                    } else {
+                        bail!("Missed coiommu_endpoints vector to store the endpoint addr");
+                    }
+                    None
+                }
+            };
+
+            if hotplug {
+                Ok((VfioDeviceVariant::Pci(vfio_pci_device), None, viommu_mapper))
+            } else {
+                Ok((
+                    VfioDeviceVariant::Pci(vfio_pci_device),
+                    simple_jail(jail_config, "vfio_device")?,
+                    viommu_mapper,
+                ))
+            }
+        }
+        VfioDeviceType::Platform => {
+            if guest_address.is_some() {
+                bail!("guest-address is not supported for VFIO platform devices");
+            }
+
+            if hotplug {
+                bail!("hotplug is not supported for VFIO platform devices");
+            }
+
+            let vfio_plat_dev =
+                VfioPlatformDevice::new(vfio_device, VmMemoryClient::new(vfio_device_tube_mem));
+
+            Ok((
+                VfioDeviceVariant::Platform(vfio_plat_dev),
+                simple_jail(jail_config, "vfio_platform_device")?,
+                None,
+            ))
+        }
+    }
+}
+
+/// Setup for devices with virtio-iommu
+pub fn setup_virtio_access_platform(
+    resources: &mut SystemAllocator,
+    iommu_attached_endpoints: &mut BTreeMap<u32, Arc<Mutex<Box<dyn MemoryMapperTrait>>>>,
+    devices: &mut [(Box<dyn BusDeviceObj>, Option<Minijail>)],
+) -> DeviceResult<(Option<BTreeMap<u32, Tube>>, Option<Tube>)> {
+    let mut translate_response_senders: Option<
+        BTreeMap<
+            u32, // endpoint id
+            Tube,
+        >,
+    > = None;
+    let mut tube_pair: Option<(Tube, Tube)> = None;
+
+    for dev in devices.iter_mut() {
+        if let Some(pci_dev) = dev.0.as_pci_device_mut() {
+            if pci_dev.supports_iommu() {
+                let endpoint_id = pci_dev
+                    .allocate_address(resources)
+                    .context("failed to allocate resources for pci dev")?
+                    .to_u32();
+                let mapper: Arc<Mutex<Box<dyn MemoryMapperTrait>>> =
+                    Arc::new(Mutex::new(Box::new(BasicMemoryMapper::new(u64::MAX))));
+                let (request_tx, _request_rx) =
+                    tube_pair.get_or_insert_with(|| Tube::pair().unwrap());
+                let CreateIpcMapperRet {
+                    mapper: ipc_mapper,
+                    response_tx,
+                } = create_ipc_mapper(
+                    endpoint_id,
+                    #[allow(deprecated)]
+                    request_tx.try_clone()?,
+                );
+                translate_response_senders
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(endpoint_id, response_tx);
+                iommu_attached_endpoints.insert(endpoint_id, mapper);
+                pci_dev.set_iommu(ipc_mapper)?;
+            }
+        }
+    }
+
+    Ok((
+        translate_response_senders,
+        tube_pair.map(|(_request_tx, request_rx)| request_rx),
+    ))
+}

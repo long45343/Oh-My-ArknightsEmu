@@ -1,0 +1,201 @@
+diff --git a/host/CMakeLists.txt b/host/CMakeLists.txt
+index 31a6358cf..d0663ffa5 100644
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -128,12 +128,13 @@ target_compile_options(
+     PRIVATE
+     -Wall
+     -Wextra
+-    -Werror
+     -Wno-missing-field-initializers
+     -Wno-unused-parameter
+     -Wno-unused-private-field
+     -Wno-return-type-c-linkage
+     -Wno-extern-c-compat
++    -Wno-c++98-compat
++    -Wno-c++98-compat-pedantic
+     -DGFXSTREAM_ENABLE_HOST_GLES=1
+     )
+ 
+diff --git a/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp b/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
+index f187cb3c5..b26c22104 100644
+--- a/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
++++ b/host/gl/gl-host-common/opengl/NativeGpuInfo_windows.cpp
+@@ -15,6 +15,12 @@
+ #include "host-common/opengl/NativeGpuInfo.h"
+ #include "host-common/opengl/emugl_config.h"
+ 
++// Stub for standalone build - the emulator config is not available
++__attribute__((weak))
++const char* emuglConfig_get_vulkan_runtime_full_path() {
++    return "vulkan-1.dll";
++}
++
+ #include "aemu/base/StringFormat.h"
+ #include "aemu/base/containers/SmallVector.h"
+ #include "aemu/base/StringFormat.h"
+diff --git a/host/vulkan/CMakeLists.txt b/host/vulkan/CMakeLists.txt
+index 487dda9a0..92966e961 100644
+--- a/host/vulkan/CMakeLists.txt
++++ b/host/vulkan/CMakeLists.txt
+@@ -68,12 +68,13 @@ target_compile_options(gfxstream-vulkan-server
+     PRIVATE
+     -Wall
+     -Wextra
+-    -Werror
+     -Wno-missing-field-initializers
+     -Wno-unused-parameter
+     -Wno-unused-private-field
+     -Wno-return-type-c-linkage
+     -Wno-extern-c-compat
++    -Wno-c++98-compat
++    -Wno-c++98-compat-pedantic
+     )
+ 
+ target_include_directories(gfxstream-vulkan-server
+diff --git a/host/vulkan/DisplayVk.cpp b/host/vulkan/DisplayVk.cpp
+index 21b1965df..2bb594928 100644
+--- a/host/vulkan/DisplayVk.cpp
++++ b/host/vulkan/DisplayVk.cpp
+@@ -133,6 +133,10 @@ bool DisplayVk::recreateSwapchain() {
+     }
+     INFO("Creating swapchain with size %" PRIu32 "x%" PRIu32 ".", surface->getWidth(),
+          surface->getHeight());
++    if (surface->getWidth() == 0 || surface->getHeight() == 0) {
++        INFO("Skipping swapchain creation with zero size, will retry later.");
++        return false;
++    }
+     auto swapChainCi = SwapChainStateVk::createSwapChainCi(
+         m_vk, surfaceVk->getSurface(), m_vkPhysicalDevice, surface->getWidth(),
+         surface->getHeight(), {m_swapChainQueueFamilyIndex, m_compositorQueueFamilyIndex});
+@@ -187,9 +191,13 @@ DisplayVk::PostResult DisplayVk::post(const BorrowedImageInfo* sourceImageInfo)
+         }
+ 
+         if (retriesRemaining < 0) {
+-            GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+-                << "Failed to create Swapchain."
+-                << " w:" << surface->getWidth() << " h:" << surface->getHeight();
++            ERR("Failed to create Swapchain. w:%d h:%d. Will keep retrying.",
++                surface->getWidth(), surface->getHeight());
++            m_needToRecreateSwapChain = true;
++            return PostResult{
++                .success = false,
++                .postCompletedWaitable = completedFuture,
++            };
+         }
+ 
+         INFO("Recreating swapchain completed.");
+diff --git a/host/vulkan/SwapChainStateVk.cpp b/host/vulkan/SwapChainStateVk.cpp
+index 68ea8e85a..ece796df6 100644
+--- a/host/vulkan/SwapChainStateVk.cpp
++++ b/host/vulkan/SwapChainStateVk.cpp
+@@ -234,23 +234,25 @@ std::optional<SwapchainCreateInfoWrapper> SwapChainStateVk::createSwapChainCi(
+             string_VkImageUsageFlags(surfaceCaps.supportedUsageFlags).c_str());
+         return std::nullopt;
+     }
+-    std::optional<VkExtent2D> maybeExtent = std::nullopt;
+-    if (surfaceCaps.currentExtent.width != UINT32_MAX && surfaceCaps.currentExtent.width == width &&
+-        surfaceCaps.currentExtent.height == height) {
+-        maybeExtent = surfaceCaps.currentExtent;
+-    } else if (width >= surfaceCaps.minImageExtent.width &&
+-               width <= surfaceCaps.maxImageExtent.width &&
+-               height >= surfaceCaps.minImageExtent.height &&
+-               height <= surfaceCaps.maxImageExtent.height) {
+-        maybeExtent = VkExtent2D({width, height});
++    VkExtent2D extent;
++    if (surfaceCaps.currentExtent.width != UINT32_MAX) {
++        // Use the surface's current extent (accounts for DPI scaling).
++        extent = surfaceCaps.currentExtent;
++        if (extent.width != width || extent.height != height) {
++            INFO("Swapchain: requested %ux%u but surface reports %ux%u, using surface extent.",
++                 width, height, extent.width, extent.height);
++        }
++    } else {
++        // Clamp to supported range.
++        extent.width = std::max(surfaceCaps.minImageExtent.width,
++                       std::min(surfaceCaps.maxImageExtent.width, width));
++        extent.height = std::max(surfaceCaps.minImageExtent.height,
++                        std::min(surfaceCaps.maxImageExtent.height, height));
+     }
+-    if (!maybeExtent.has_value()) {
+-        ERR("Failed to create swapchain: extent(%" PRIu64 "x%" PRIu64
+-                                ") not supported.",
+-                                static_cast<uint64_t>(width), static_cast<uint64_t>(height));
++    if (extent.width == 0 || extent.height == 0) {
++        ERR("Failed to create swapchain: zero extent.");
+         return std::nullopt;
+     }
+-    auto extent = maybeExtent.value();
+     uint32_t imageCount = surfaceCaps.minImageCount + 1;
+     if (surfaceCaps.maxImageCount != 0 && surfaceCaps.maxImageCount < imageCount) {
+         imageCount = surfaceCaps.maxImageCount;
+diff --git a/host/vulkan/VkDecoderGlobalState.cpp b/host/vulkan/VkDecoderGlobalState.cpp
+index f79a06df7..b7045c6f4 100644
+--- a/host/vulkan/VkDecoderGlobalState.cpp
++++ b/host/vulkan/VkDecoderGlobalState.cpp
+@@ -5197,9 +5197,9 @@ class VkDecoderGlobalState::Impl {
+                     &localAllocInfo.memoryTypeIndex, &colorBufferMemoryUsesDedicatedAlloc,
+                     &mappedPtr)) {
+                 if (mSnapshotState != SnapshotState::Loading) {
+-                    GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+-                        << "Failed to get allocation info for ColorBuffer:"
+-                        << importCbInfoPtr->colorBuffer;
++                    ERR("Failed to get allocation info for ColorBuffer: %u. Returning error.",
++                        importCbInfoPtr->colorBuffer);
++                    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                 }
+                 // During snapshot load there could be invalidated references to
+                 // color buffers.
+diff --git a/host/vulkan/cereal/common/goldfish_vk_marshaling.cpp b/host/vulkan/cereal/common/goldfish_vk_marshaling.cpp
+index ae05332b4..7021b79dc 100644
+--- a/host/vulkan/cereal/common/goldfish_vk_marshaling.cpp
++++ b/host/vulkan/cereal/common/goldfish_vk_marshaling.cpp
+@@ -20700,10 +20700,9 @@ void marshal_extension_struct(VulkanStream* vkStream, VkStructureType rootType,
+         }
+ #endif
+         default: {
+-            // fatal; the switch is only taken if the extension struct is known
+-            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], aborting.\n", __func__,
++            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], skipping.\n", __func__,
+                     string_VkStructureType(VkStructureType(structType)), structType);
+-            abort();
++            return;
+         }
+     }
+ }
+@@ -22095,10 +22094,9 @@ void unmarshal_extension_struct(VulkanStream* vkStream, VkStructureType rootType
+         }
+ #endif
+         default: {
+-            // fatal; the switch is only taken if the extension struct is known
+-            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], aborting.\n", __func__,
++            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], skipping.\n", __func__,
+                     string_VkStructureType(VkStructureType(structType)), structType);
+-            abort();
++            return;
+         }
+     }
+ }
+diff --git a/host/vulkan/cereal/common/goldfish_vk_reserved_marshaling.cpp b/host/vulkan/cereal/common/goldfish_vk_reserved_marshaling.cpp
+index 748857516..ae2b8e94e 100644
+--- a/host/vulkan/cereal/common/goldfish_vk_reserved_marshaling.cpp
++++ b/host/vulkan/cereal/common/goldfish_vk_reserved_marshaling.cpp
+@@ -16432,10 +16432,15 @@ void reservedunmarshal_extension_struct(VulkanStream* vkStream, VkStructureType
+         }
+ #endif
+         default: {
+-            // fatal; the switch is only taken if the extension struct is known
+-            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], aborting.\n", __func__,
++            // Skip unknown extension structs instead of aborting.
++            // This happens when guest Mesa knows about newer extensions than the host decoder.
++            fprintf(stderr, " %s, Unhandled Vulkan structure type %s [%d], skipping.\n", __func__,
+                     string_VkStructureType(VkStructureType(structType)), structType);
+-            abort();
++            // Clear the pNext to prevent chaining into garbage
++            if (structExtension_out) {
++                ((VkBaseOutStructure*)structExtension_out)->pNext = nullptr;
++            }
++            return;
+         }
+     }
+ }

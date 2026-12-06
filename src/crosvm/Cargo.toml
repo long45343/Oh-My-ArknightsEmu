@@ -1,0 +1,688 @@
+[package]
+name = "crosvm"
+version = "0.1.0"
+authors = ["The ChromiumOS Authors"]
+edition = "2021"
+license = "BSD-3-Clause"
+default-run = "crosvm"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "crosvm"
+path = "src/main.rs"
+
+[profile.release]
+panic = 'abort'
+opt-level = 3
+overflow-checks = true
+
+[profile.release-test]
+inherits = 'release'
+panic = 'unwind'
+
+# Reproduces the options used when building crosvm for ChromeOS.
+[profile.chromeos]
+inherits = "release"
+strip = "symbols"
+
+# Enables LTO to further reduce the size of the binary.
+[profile.lto]
+inherits = "chromeos"
+lto = true
+
+# Set codegen units to 1 to further reduce binary size.
+[profile.largecodegen]
+inherits = "lto"
+codegen-units = 1
+
+[workspace]
+# Explicitly list all crates of crosvm as workspace members since not all of them may be referenced
+# by dependencies.
+members = [
+    "aarch64",
+    "aarch64_sys_reg",
+    "acpi_tables",
+    "android_audio",
+    "arch",
+    "argh_helpers",
+    "audio_util",
+    "audio_streams_conformance_test",
+    "base",
+    "base_tokio",
+    "bit_field",
+    "proc_init",
+    "common/audio_streams",
+    "common/balloon_control",
+    "common/data_model",
+    "common/sync",
+    "cros_async",
+    "cros_fdt",
+    "cros_tracing",
+    "crosvm_cli",
+    "crosvm_control",
+    "devices",
+    "disk",
+    "e2e_tests",
+    "ext2",
+    "fuse",
+    "fuzz",
+    "gpu_display",
+    "hypervisor",
+    "hypervisor/hypervisor_test_macro",
+    "io_uring",
+    "jail",
+    "kernel_cmdline",
+    "kernel_loader",
+    "kvm_sys",
+    "libcras_stub",
+    "linux_input_sys",
+    "media/ffmpeg",
+    "metrics",
+    "metrics_events",
+    "net_sys",
+    "net_util",
+    "power_monitor",
+    "prebuilts",
+    "protos",
+    "proto_build_tools",
+    "resources",
+    "riscv64",
+    "serde_keyvalue",
+    "snapshot",
+    "swap",
+    "system_api",
+    "third_party/vmm_vhost",
+    "tools/impl/catapult_converter",
+    "tube_transporter",
+    "usb_sys",
+    "usb_util",
+    "vendor/generic/anti_tamper",
+    "vendor/generic/crash_report",
+    "vendor/generic/crypto",
+    "vendor/generic/devices",
+    "vfio_sys",
+    "vhost",
+    "virtio_sys",
+    "vm_control",
+    "vm_memory",
+    "win_audio",
+    "win_util",
+    "x86_64",
+]
+
+# Exclude crates from crosvm builds completely. Avoid using this if possible as crates added here
+# will not be tested in CI and may break at any time.
+exclude = [
+    "sandbox",
+    "tools/audio_streams_conformance_test",
+    "tools/examples/baremetal",
+    "perfetto",
+
+    # This crate depends on optional features and is compiled via dependencies when enabled.
+    "media/libvda",
+]
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[workspace.dependencies]
+# Workspace members
+aarch64 = { path = "aarch64" }
+aarch64_sys_reg = { path = "aarch64_sys_reg" }
+acpi_tables = { path = "acpi_tables" }
+android_audio = { path = "android_audio" }
+anti_tamper = { path = "vendor/generic/anti_tamper" }
+arch = { path = "arch" }
+argh_helpers = { path = "argh_helpers" }
+audio_streams = { path = "common/audio_streams" }
+audio_streams_conformance_test = { path = "audio_streams_conformance_test" }
+audio_util = { path = "audio_util" }
+balloon_control = { path = "common/balloon_control" }
+base = { path = "base" }
+base_tokio = { path = "base_tokio" }
+bit_field = { path = "bit_field" }
+proc_init = { path = "proc_init" }
+catapult_converter = { path = "tools/impl/catapult_converter" }
+crash_report = { path = "vendor/generic/crash_report" }
+cros_async = { path = "cros_async" }
+cros_fdt = { path = "cros_fdt" }
+cros_tracing = { path = "cros_tracing" }
+crosvm_cli = { path = "crosvm_cli" }
+crosvm_control = { path = "crosvm_control" }
+crypto = { path = "vendor/generic/crypto", package = "crypto_generic" }
+data_model = { path = "common/data_model" }
+devices = { path = "devices" }
+device_virtio_9p = { path = "devices/device_virtio_9p" }
+device_virtio_block = { path = "devices/device_virtio_block" }
+device_virtio_console = { path = "devices/device_virtio_console" }
+device_virtio_fs = { path = "devices/device_virtio_fs" }
+device_virtio_net = { path = "devices/device_virtio_net" }
+device_virtio_pmem = { path = "devices/device_virtio_pmem" }
+device_virtio_rng = { path = "devices/device_virtio_rng" }
+device_virtio_scsi = { path = "devices/device_virtio_scsi" }
+device_virtio_snd = { path = "devices/device_virtio_snd" }
+device_virtio_tpm = { path = "devices/device_virtio_tpm" }
+device_virtio_vsock = { path = "devices/device_virtio_vsock" }
+disk = { path = "disk" }
+e2e_tests = { path = "e2e_tests" }
+ext2 = { path = "ext2" }
+ffmpeg = { path = "media/ffmpeg" }
+fuse = { path = "fuse" }
+fuzz = { path = "fuzz" }
+gpu_display = { path = "gpu_display" }
+hypervisor = { path = "hypervisor" }
+hypervisor_test_macro = { path = "hypervisor/hypervisor_test_macro" }
+io_uring = { path = "io_uring" }
+jail = { path = "jail" }
+kernel_cmdline = { path = "kernel_cmdline" }
+kernel_loader = { path = "kernel_loader" }
+kvm_sys = { path = "kvm_sys" }
+libcras_stub = { path = "libcras_stub" }
+linux_input_sys = { path = "linux_input_sys" }
+metrics = { path = "metrics" }
+metrics_events = { path = "metrics_events" }
+net_sys = { path = "net_sys" }
+net_util = { path = "net_util" }
+power_monitor = { path = "power_monitor" }
+prebuilts = { path = "prebuilts" }
+proto_build_tools = { path = "proto_build_tools" }
+protos = { path = "protos" }
+resources = { path = "resources" }
+riscv64 = { path = "riscv64" }
+sandbox = { path = "sandbox" }
+serde_keyvalue = { path = "serde_keyvalue" }
+snapshot = { path = "snapshot" }
+swap = { path = "swap" }
+sync = { path = "common/sync" }
+system_api = { path = "system_api" }
+tube_transporter = { path = "tube_transporter" }
+usb_sys = { path = "usb_sys" }
+usb_util = { path = "usb_util" }
+vendor_devices = { path = "vendor/generic/devices" }
+vfio_sys = { path = "vfio_sys" }
+vhost = { path = "vhost" }
+virtio_sys = { path = "virtio_sys" }
+vm_control = { path = "vm_control" }
+vm_memory = { path = "vm_memory" }
+vmm_vhost = { path = "third_party/vmm_vhost" }
+win_audio = { path = "win_audio" }
+win_util = { path = "win_util" }
+x86_64 = { path = "x86_64" }
+
+# External dependencies
+anyhow = "1"
+argh = "0.1.10"
+cfg-if = "1.0.0"
+ciborium = "0.2.2"
+enumn = "0.1.0"
+gdbstub = "0.7.0"
+gdbstub_arch = "0.3.0"
+libc = "0.2.188"
+rand = "0.9.2"
+remain = "0.2"
+rutabaga_gfx = "=0.1.80"
+serde = "1.0"
+serde_json = "1"
+static_assertions = "1.1"
+thiserror = "1.0.23"
+tokio = { version = "1.29.1", features = ["net", "rt-multi-thread", "time", "sync", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+windows = { version = "0.61.1" }
+
+[features]
+## Default features of crosvm. This selection is somewhat arbitrary for historical reasons.
+default = ["audio", "balloon", "document-features", "gpu", "qcow", "usb", "libvda-stub", "net", "slirp", "virtio_wl"]
+
+## Enables packaging compatibility with sandboxed AppImage
+appimage = ["jail/appimage"]
+
+## Enables support for the Android [sparse image format](https://android.googlesource.com/platform/system/core/+/HEAD/libsparse/sparse_format.h)
+## in the block device.
+android-sparse = ["disk/android-sparse"]
+
+## Enables cross-platform audio devices
+audio = ["devices/audio", "vm_control/audio", "dep:device_virtio_snd"]
+
+## Enables the virtio-balloon device which allows dynamic scaling of memory via `vm_control`
+## commands. See [Balloon Device](https://crosvm.dev/book/devices/balloon.html) for more
+## information.
+balloon = ["devices/balloon", "vm_control/balloon"]
+
+## Enables the composite-disk format, which adds protobufs as a dependency of the build. This format
+## is intended to speed up crosvm's usage in CI environments that might otherwise have to
+## concatenate large file system images into a single disk image.
+composite-disk = ["protos/composite-disk", "protobuf", "disk/composite-disk", "uuid"]
+
+## Enables support for using a seekable zstd archive of a raw disk image as a read-only disk.
+## See [Format Specs](https://github.com/facebook/zstd/tree/v1.5.6/contrib/seekable_format) for
+## more information.
+zstd-disk = ["disk/zstd-disk"]
+
+## Enables virtiofs uid-gid mapping from the host side through command line when user-namespace
+## isn't available for non-root users. This format is supported only for vhost-user-fs.
+fs_runtime_ugid_map = ["device_virtio_fs/fs_runtime_ugid_map"]
+
+## Enables using gdb to debug the guest kernel. See
+## [GDB Support](https://crosvm.dev/book/running_crosvm/advanced_usage.html#gdb-support) for more
+## information.
+gdb = [
+    "aarch64/gdb",
+    "arch/gdb",
+    "gdbstub",
+    "gdbstub_arch",
+    "riscv64/gdb",
+    "vm_control/gdb",
+    "x86_64/gdb",
+]
+
+## Enables virtio-net and vhost-user-net backend.
+net = ["devices/net", "device_virtio_net", "net_util", "vhost"]
+
+## Enables PCI hotplug. Only available on Linux, and currently only for x86/x86-64.
+pci-hotplug = ["devices/pci-hotplug", "device_virtio_net?/pci-hotplug", "vm_control/pci-hotplug"]
+
+## Enables virtio-pvclock. Currently only available for x86-64 and aarch64.
+pvclock = ["devices/pvclock"]
+
+## Enables the use of the qcow format for block devices.
+qcow = ["disk/qcow"]
+
+## Enables the registered_events mechanisms.
+registered_events = ["protos/registered_events", "protobuf", "base/proto_tube", "vm_control/registered_events", "devices/registered_events"]
+
+## Enables vmm-swap of guest memory. This is only available on Linux.
+swap = ["aarch64/swap", "arch/swap", "devices/swap", "vm_control/swap", "x86_64/swap", "swap/enable"]
+
+## Enables collection of VM statistics.
+stats = ["devices/stats"]
+
+## Supports tokio as an asynchronous executor.
+tokio = ["cros_async/tokio"]
+
+## Enables USB host device passthrough via an emulated XHCI controller.
+## USB is supported only on unix/linux. The feature is a no-op on windows.
+usb = ["devices/usb"]
+
+## Enables support for defining virtio devices as vendor crates
+vendor-devices = ["vendor_devices"]
+
+## Enables the virtio-wl device.
+virtio_wl = ["devices/virtio_wl"]
+
+## Enables the non-upstream virtio wayland protocol. This can be used in conjuction with the gpu
+## feature to enable a zero-copy display pipeline.
+wl-dmabuf = ["devices/gbm"]
+
+## Enables the usage of the X11 protocol for display on the host.
+x = ["devices/x"]
+
+#! ### Graphics features
+
+## Enables basic virtio-gpu support. This includes basic display and input features, but lacks 3D
+## acceleration in the absence of other crosvm features.
+gpu = ["devices/gpu", "gpu_display", "rutabaga_gfx", "vm_control/gpu"]
+
+## Enables 3D acceleration for the guest via the gfxstream protocol over virtio-gpu.
+gfxstream = ["rutabaga_gfx/gfxstream"]
+
+## Enables window specific gfxstream integration in gpu_display.
+gfxstream_display = ["gpu_display/gfxstream_display"]
+
+## Enables 3D acceleration for the guest via the virglrenderer library over virtio-gpu.
+virgl_renderer = ["devices/virgl_renderer"]
+
+## Enables the usage of Vulkan for display on the host.
+vulkan_display = ["gpu_display/vulkan_display"]
+
+# Enables the highly experimental vulkan graphics buffer allocator.
+# see rutabaga_gfx/Cargo.toml for instructions on building with enabled.
+vulkano = ["rutabaga_gfx/vulkano"]
+
+# Enables the GPU display backend for Android. The backend uses Android surface as the backing
+# store.
+android_display = ["devices/android_display"]
+
+# Stub implementation of the Android display backend. This is only used for building and testing the
+# Android display backend on a non-Android target
+android_display_stub = ["devices/android_display_stub"]
+
+#! ### Video features
+#!
+#! See [Video Device](https://crosvm.dev/book/devices/video.html) for more information.
+
+## Enables the video decoding device
+video-decoder = ["devices/video-decoder"]
+
+## Enables the video encoding device
+video-encoder = ["devices/video-encoder"]
+
+## Enables the ffmpeg backend of video devices.
+ffmpeg = ["devices/ffmpeg"]
+
+# Enables the VAAPI backend of video devices.
+vaapi = ["devices/vaapi"]
+
+## Enables the virtio-media device.
+media = ["devices/media"]
+
+#! ### Linux-specific feature flags
+
+## Enables the use of the GenieZone hypervisor
+geniezone = ["devices/geniezone", "hypervisor/geniezone"]
+
+## Enables the use of the Gunyah hypervisor
+gunyah = ["devices/gunyah", "hypervisor/gunyah"]
+
+## Enables the use of the Halla hypervisor
+halla = ["devices/halla", "hypervisor/halla"]
+
+## Enables the Linux trace_marker backend for cros_tracing. This backend is only
+## supported on Linux systems. It sends all cros_tracing tracepoints to the tracefs
+## filesystem if mounted, for easier debugging with tools like trace-cmd.
+trace_marker = ["cros_tracing/trace_marker"]
+
+## Facilitate tracing all syscalls by sandboxed processes.
+seccomp_trace = ["jail/seccomp_trace","base/seccomp_trace","devices/seccomp_trace"]
+
+## Enables virtio-gpu devices to request a non-coherent memory mapping from the
+## hypervisor. Currently only supported in KVM on x86 and requires kernel
+## patches from:
+## <https://lore.kernel.org/all/20240105091535.24760-1-yan.y.zhao@intel.com/>
+noncoherent-dma = ["devices/noncoherent-dma", "hypervisor/noncoherent-dma"]
+
+#! ### Windows-specific feature flags
+#!
+#! These feature flags are only available on Windows builds of crosvm.
+
+## Enables the use of the HAXM hypervisor
+haxm = ["hypervisor/haxm"]
+
+## Enables the use of the WHPX hypervisor
+whpx = ["devices/whpx", "hypervisor/whpx"]
+
+## Enables a libslirp based network device. Currently only supported on Windows.
+slirp = ["device_virtio_net?/slirp", "net_util/slirp"]
+
+## Enables slirp debugging.
+slirp-debug = ["net_util/slirp-debug"]
+
+## Enables slirp capture.
+slirp-ring-capture = [
+    "net_util/slirp-ring-capture",
+    "device_virtio_net?/slirp-ring-capture",
+]
+
+#! ### Non-additive feature flags
+#!
+#! These feature flags change the behavior of crosvm instead of adding functionality.
+#! This is deprecated and will be phased out.
+
+## Run crosvm with `--disable-sandbox` by default.
+default-no-sandbox = []
+
+#! ### Project specific features
+#!
+#! These features are specific to downstream projects and may not be functional or useful
+#! for standard linux builds of crosvm.
+#! They are however enabled in upstream builds for compile and test coverage in CI.
+
+#! #### ChromeOS
+#!
+#! These features will only be functional in ChromeOS builds running on ChromeOS.
+
+## Enables ARCVM specified virtio-fs feature including:
+## - Support quota reporting for ARCVM
+##   Requires access to the org.chromium.ArcQuota dbus service.
+## - Support for FS_IOC_SETPERMISSION ioctl
+## - Support for FS_IOC_SETPATHXATTR ioctl
+arc_quota = ["device_virtio_fs/arc_quota"]
+
+## Enables use of Android AAudio virtio-snd backend.
+audio_aaudio = ["device_virtio_snd/audio_aaudio"]
+
+## Stub implementation of Android AAudio NDK library. This is only used for building and testing the
+## Android audio on a non-Android target
+libaaudio_stub = ["android_audio/libaaudio_stub"]
+
+## Enables use of the ChromeOS audio server. ChromeOS builds will replace libcras_stub with an
+## implementation that talks to the audio server. In upstream builds, using this option will panic.
+audio_cras = ["device_virtio_snd/audio_cras", "devices/audio_cras", "libcras"]
+
+## Enables the VDA backend of the video devices. This feature requires the ChromeOS only
+## libvda library and can be compiled but not linked. See b/244619291.
+libvda = ["devices/libvda"]
+
+## Builds the VDA video backend with a set of no-ops stubs instead of linking with libvda, which is
+## only available on ChromeOS.
+libvda-stub = ["devices/libvda-stub"]
+
+## Enables battery reporting via the ChromeOS powerd. Requires access to the
+## `org.chromium.PowerManager` dbus service.
+power-monitor-powerd = ["arch/power-monitor-powerd"]
+
+## Enables a virtualized TPM device that uses the `org.chromium.Vtpm` dbus service.
+vtpm = ["device_virtio_tpm"]
+
+#! #### Windows-future
+#!
+#! These features will only be functional in future builds of windows crosvm.
+
+## Enables reporting of crosvm crashes
+crash-report = ["proc_init/crash-report", "crash_report"]
+
+gvm = []
+perfetto = []
+process-invariants = []
+prod-build = []
+sandbox = []
+
+#! ### Platform Feature Sets
+#!
+#! These feature flags enable all features that are supported for a given platform.
+#! Note that these may include project specific features that will not be functional at runtime but
+#! are enabled for compile and test coverage.
+
+## All features that are compiled and tested for aarch64 and x86_64
+all-default = [
+    "android-sparse",
+    "arc_quota",
+    "audio_cras",
+    "composite-disk",
+    "crash-report",
+    "default",
+    "ffmpeg",
+    "fs_runtime_ugid_map",
+    "gdb",
+    "geniezone",
+    "gfxstream",
+    "gfxstream_display",
+    "libvda-stub",
+    "media",
+    "net",
+    "noncoherent-dma",
+    "pci-hotplug",
+    "power-monitor-powerd",
+    "pvclock",
+    "registered_events",
+    "slirp",
+    "swap",
+    "tokio",
+    "trace_marker",
+    "vaapi",
+    "vendor-devices",
+    "video-decoder",
+    "video-encoder",
+    "virgl_renderer",
+    "vtpm",
+    "wl-dmabuf",
+    "x",
+    "zstd-disk"
+]
+
+## All features that are compiled and tested for aarch64
+all-aarch64 = [
+    "audio_aaudio",
+    "all-default",
+    "android_display",
+    "android_display_stub",
+    "gunyah",
+    "halla",
+    "libaaudio_stub",
+]
+
+## All features that are compiled and tested for riscv64
+all-riscv64 = [
+    "gdb",
+    "default",
+]
+
+## All features that are compiled and tested for x86_64
+all-x86_64 = [
+    "audio_aaudio",
+    "all-default",
+    "android_display",
+    "android_display_stub",
+    "kvm_sys",
+    "libaaudio_stub",
+    "scudo"
+]
+
+## All features that are compiled and tested for mingw64
+all-mingw64 = [
+    "android-sparse",
+    "audio",
+    "balloon",
+    "crash_report",
+    "gpu",
+    "haxm",
+    "net",
+    "slirp",
+    "slirp-debug",
+    "stats",
+    "vulkan_display",
+    "pvclock",
+]
+
+## All features that are compiled and tested for msvc64
+all-msvc64 = [ "all-mingw64" ]
+
+## All features that are compiled and tested for android builds
+all-android = [
+    "android-sparse",
+    "audio",
+    "audio_aaudio",
+    "balloon",
+    "composite-disk",
+    "fs_runtime_ugid_map",
+    "gdb",
+    "gdbstub",
+    "gdbstub_arch",
+    "geniezone",
+    "gunyah",
+    "halla",
+    "libaaudio_stub",
+    "net",
+    "qcow",
+    "usb",
+]
+
+[dependencies]
+anyhow = { workspace = true }
+arch = { workspace = true }
+argh = { workspace = true }
+argh_helpers = { workspace = true }
+aarch64_sys_reg = { workspace = true }
+base = { workspace = true }
+proc_init = { workspace = true }
+cfg-if = { workspace = true }
+crash_report = { workspace = true, optional = true }
+cros_async = { workspace = true }
+cros_tracing = { workspace = true }
+crosvm_cli = { workspace = true }
+devices = { workspace = true }
+device_virtio_block = { workspace = true }
+device_virtio_console = { workspace = true }
+device_virtio_net = { workspace = true, optional = true }
+device_virtio_rng = { workspace = true }
+device_virtio_scsi = { workspace = true }
+device_virtio_snd = { workspace = true, optional = true }
+device_virtio_tpm = { workspace = true, optional = true }
+device_virtio_vsock = { workspace = true }
+disk = { workspace = true }
+document-features = { version = "0.2", optional = true }
+gdbstub = { workspace = true, optional = true }
+gdbstub_arch = { workspace = true, optional = true }
+rutabaga_gfx = { workspace = true, optional = true }
+hypervisor = { workspace = true }
+jail = { workspace = true }
+kernel_cmdline = { workspace = true }
+kernel_loader = { workspace = true }
+kvm_sys = { workspace = true, optional = true }
+libc = { workspace = true }
+libcras = { version = "*", optional = true }
+# Compile out trace statements in release builds
+log = { version = "0", features = ["release_max_level_debug"]}
+metrics = { workspace = true }
+metrics_events = { workspace = true }
+net_util = { workspace = true, optional = true }
+protobuf = { version = "3.2", optional = true }
+protos = { workspace = true, optional = true }
+remain = { workspace = true }
+resources = { workspace = true }
+scudo = { version = "0.1", optional = true }
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true }
+serde_keyvalue = { workspace = true, features = ["argh_derive"] }
+smallvec = "1.6.1"
+static_assertions = { workspace = true }
+swap = { workspace = true, optional = true }
+sync = { workspace = true }
+thiserror = { workspace = true }
+vm_control = { workspace = true }
+acpi_tables = { workspace = true }
+vm_memory = { workspace = true }
+vmm_vhost = { workspace = true }
+uuid = { workspace = true, optional = true }
+vendor_devices = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+riscv64 = { workspace = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+x86_64 = { workspace = true }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+aarch64 = { workspace = true }
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+device_virtio_fs = { workspace = true }
+device_virtio_9p = { workspace = true }
+device_virtio_pmem = { workspace = true }
+minijail = "*" # provided by ebuild
+p9 = "0.3.1"
+vhost = { workspace = true, optional = true }
+android_audio = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+anti_tamper = { workspace = true }
+ctrlc = "3"
+futures = "0.3"
+gpu_display = { workspace = true, optional = true }
+rand = { workspace = true }
+sandbox = { workspace = true }
+cros_tracing = { workspace = true }
+tube_transporter = { workspace = true }
+winapi = "0.3"
+win_util = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+tempfile = "3"
+uuid = { workspace = true }
+
+[patch.crates-io]
+audio_streams = { path = "common/audio_streams" }
+libcras = { path = "libcras_stub" } # ignored by ebuild
+minijail = { path = "third_party/minijail/rust/minijail" } # ignored by ebuild

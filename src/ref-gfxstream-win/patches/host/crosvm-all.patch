@@ -1,0 +1,192 @@
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+index 5e1f411ac..56e012e3a 100644
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -151,7 +151,11 @@ impl Surface {
+             window.scanout_id()
+         );
+ 
+-        let initial_host_viewport_size = window.get_client_rect().context(CONTEXT_MESSAGE)?.size;
++        // Use display params as initial viewport since window may not be sized yet.
++        let initial_host_viewport_size = {
++            let (w, h) = display_params.get_virtual_display_size();
++            size2(w as i32, h as i32)
++        };
+         let virtual_display_size = {
+             let (width, height) = display_params.get_virtual_display_size();
+             size2(width, height).checked_cast()
+diff --git a/gpu_display/src/gpu_display_win/virtual_display_manager.rs b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+index a5c33b0b5..bf8c79032 100644
+--- a/gpu_display/src/gpu_display_win/virtual_display_manager.rs
++++ b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+@@ -5,6 +5,7 @@
+ use euclid::Box2D;
+ use euclid::Size2D;
+ use euclid::Transform2D;
++use euclid::rect;
+ 
+ use super::HostWindowSpace;
+ use super::VirtualDisplaySpace;
+@@ -16,24 +17,28 @@ type HostToGuestTransform = Transform2D<f64, HostWindowSpace, VirtualDisplaySpac
+ /// This struct is managing the host window to guest display coordinates transform.
+ pub struct NoopVirtualDisplayManager {
+     host_to_guest_transform: HostToGuestTransform,
++    host_viewport_size: HostWindowSize,
+ }
+ 
+ impl NoopVirtualDisplayManager {
+     pub fn new(
+-        _host_viewport_size: &HostWindowSize,
++        host_viewport_size: &HostWindowSize,
+         _virtual_display_size: &VirtualDisplaySize,
+     ) -> Self {
+         Self {
+             host_to_guest_transform: Default::default(),
++            host_viewport_size: *host_viewport_size,
+         }
+     }
+ 
+     /// Returns the rectangle to show the virtual display in the host window coordinate.
+     pub fn get_virtual_display_projection_box(&self) -> Box2D<i32, HostWindowSpace> {
+-        Default::default()
++        rect(0, 0, self.host_viewport_size.width, self.host_viewport_size.height).to_box2d()
+     }
+ 
+-    pub fn update_host_guest_transforms(&mut self, _host_viewport_size: &HostWindowSize) {}
++    pub fn update_host_guest_transforms(&mut self, host_viewport_size: &HostWindowSize) {
++        self.host_viewport_size = *host_viewport_size;
++    }
+ 
+     pub fn get_host_to_guest_transform(&self) -> &HostToGuestTransform {
+         &self.host_to_guest_transform
+diff --git a/gpu_display/src/gpu_display_win/window_manager.rs b/gpu_display/src/gpu_display_win/window_manager.rs
+index f9ca33d84..9668a38ac 100644
+--- a/gpu_display/src/gpu_display_win/window_manager.rs
++++ b/gpu_display/src/gpu_display_win/window_manager.rs
+@@ -5,31 +5,66 @@
+ use std::rc::Rc;
+ 
+ use anyhow::Result;
++use base::info;
+ use base::Tube;
++use euclid::rect;
++use winapi::shared::windef::RECT;
++use winapi::um::winuser::AdjustWindowRectEx;
++use winapi::um::winuser::GetWindowLongW;
++use winapi::um::winuser::GWL_EXSTYLE;
++use winapi::um::winuser::GWL_STYLE;
++use winapi::um::winuser::SWP_SHOWWINDOW;
+ 
+ use super::math_util::Size;
+ use super::surface::DisplayProperties;
++use super::window::BasicWindow;
+ use super::window::GuiWindow;
+ use super::window_message_processor::WindowPosMessage;
++use super::HostWindowSpace;
+ 
+-pub(crate) struct NoopWindowManager {}
++pub(crate) struct NoopWindowManager {
++    display_properties: DisplayProperties,
++}
+ 
+ impl NoopWindowManager {
+-    /// If initialized in fullscreen mode, we would use 16:9 aspect ratio when switching to windowed
+-    /// mode. Note that the caller should call `set_initial_window_pos()` after window messages can
+-    /// be routed to `WindowManager`.
+     pub fn new(
+         _window: &GuiWindow,
+-        _display_properties: &DisplayProperties,
++        display_properties: &DisplayProperties,
+         _initial_host_viewport_size: Size,
+         _gpu_main_display_tube: Option<Rc<Tube>>,
+     ) -> Result<Self> {
+-        Ok(Self {})
++        Ok(Self {
++            display_properties: display_properties.clone(),
++        })
+     }
+ 
+-    /// This should be called only after window messages can be routed to `WindowManager`, since we
+-    /// rely on them to properly set the host viewport size after resizing the window.
+-    pub fn set_initial_window_pos(&mut self, _window: &GuiWindow) -> Result<()> {
++    pub fn set_initial_window_pos(&mut self, window: &GuiWindow) -> Result<()> {
++        let client_w = self.display_properties.window_width as i32;
++        let client_h = self.display_properties.window_height as i32;
++
++        // SAFETY: window handle is valid while GuiWindow exists.
++        let hwnd = unsafe { window.handle() };
++        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
++        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
++
++        let mut r = RECT {
++            left: 0,
++            top: 0,
++            right: client_w,
++            bottom: client_h,
++        };
++        unsafe { AdjustWindowRectEx(&mut r, style, 0, ex_style) };
++        let window_w = r.right - r.left;
++        let window_h = r.bottom - r.top;
++
++        info!(
++            "Setting initial window pos: client {}x{}, window {}x{}, hidden={}",
++            client_w, client_h, window_w, window_h, self.display_properties.start_hidden
++        );
++        if !self.display_properties.start_hidden {
++            let window_rect = rect::<i32, HostWindowSpace>(100, 100, window_w, window_h);
++            window.set_pos(&window_rect, SWP_SHOWWINDOW)?;
++        }
+         Ok(())
+     }
+ 
+diff --git a/gpu_display/src/gpu_display_win/window_procedure_thread.rs b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+index a66b43855..75e114c6e 100644
+--- a/gpu_display/src/gpu_display_win/window_procedure_thread.rs
++++ b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+@@ -51,6 +51,13 @@ use winapi::um::winbase::WAIT_OBJECT_0;
+ use winapi::um::winnt::MAXIMUM_WAIT_OBJECTS;
+ use winapi::um::winuser::*;
+ 
++// DPI awareness - not in winapi crate
++type DPI_AWARENESS_CONTEXT = isize;
++const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: DPI_AWARENESS_CONTEXT = -4;
++extern "system" {
++    fn SetThreadDpiAwarenessContext(dpiContext: DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT;
++}
++
+ use super::window::get_current_module_handle;
+ use super::window::GuiWindow;
+ use super::window::MessageOnlyWindow;
+@@ -338,6 +345,10 @@ impl WindowProcedureThread {
+         gpu_main_display_tube: Option<Tube>,
+         close_requested_event: Event,
+     ) {
++        // Set per-thread DPI awareness to prevent Windows scaling.
++        unsafe {
++            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
++        }
+         let gpu_main_display_tube = gpu_main_display_tube.map(Rc::new);
+         // SAFETY:
+         // Safe because the dispatcher will take care of the lifetime of the `MessageOnlyWindow` and
+@@ -571,7 +582,7 @@ impl WindowProcedureThread {
+                     })?
+                     .as_str(),
+                 /* title */ Self::get_window_title().as_str(),
+-                /* dw_style */ WS_POPUP | WS_CLIPCHILDREN,
++                /* dw_style */ WS_POPUP | WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX,
+                 // The window size and style can be adjusted later when `Surface` is created.
+                 &size2(1, 1),
+             )?);
+diff --git a/src/sys/windows.rs b/src/sys/windows.rs
+index 0f99a6ebd..1850012c6 100644
+--- a/src/sys/windows.rs
++++ b/src/sys/windows.rs
+@@ -2433,7 +2433,7 @@ fn run_config_inner(
+             )?;
+ 
+             let mut irq_chip = match irq_chip {
+-                IrqChipKind::Kernel => unimplemented!("Kernel irqchip mode not supported by WHPX"),
++                IrqChipKind::Kernel {} => unimplemented!("Kernel irqchip mode not supported by WHPX"),
+                 IrqChipKind::Split => {
+                     if !apic_emulation_supported {
+                         panic!(
