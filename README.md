@@ -51,11 +51,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/launch/launch-crdroi
 
 **Oh-My-ArknightsEmu** is an open-source Windows 11 Android emulator built on **WHPX + crosvm + gfxstream + ANGLE (Vulkan) + DigitalisX64**, aiming for playable pure-ARM64 gaming (*Arknights* benchmarked) without custom Windows kernel drivers. See [PROGRESS.md](PROGRESS.md) for benchmark numbers and [docs/ARCHITECTURE_AND_GUIDE.md](docs/ARCHITECTURE_AND_GUIDE.md) for engineering notes.
 
-- **Status (Verified vs Untested)**: Clean-clone builds of `gfxstream_backend.dll` and `crosvm.exe` pass with 0 Rust warnings, and `net_util` (7/7) / `win_audio` (36/36) unit tests pass. However, after path generalization for open-source release, `fetch-berberis-deps.sh` + WSL Berberis builds, `scripts/image/*`, `launch-a17.ps1`, and live boot/gaming regression on the newly built binaries are **not yet tested** (syntax/patch-checked only). `crDroid 13.1` also still lacks A17's `glUnmapBuffer` bypass patch.
-- **Excluded Directories**: `guest/` (40 GiB+ images/local data) is gitignored. `src/aosp-extra/` and `src/digitalis/` contain 12 nested `.git` repos and Linux symlinks that break direct root commits and Windows checkouts; run [`scripts/build/fetch-berberis-deps.sh`](scripts/build/fetch-berberis-deps.sh) to clone pinned commits and apply patches `0016` / `0018`.
+- **Status**: Clean-clone builds of `gfxstream_backend.dll` and `crosvm.exe` pass with 0 Rust warnings, and `net_util` (7/7) / `win_audio` (36/36) unit tests pass. However, after path generalization for open-source release, `fetch-berberis-deps.sh` + WSL Berberis builds, `scripts/image/*`, `launch-a17.ps1`, and live boot/gaming regression on the newly built binaries are **not yet tested** (syntax/patch-checked only). `crDroid 13.1` also still lacks A17's `glUnmapBuffer` bypass patch.
 - **Build & Launch**:
   ```bash
   source scripts/env.sh && bash scripts/build/build-gfxstream.sh -j 12 && bash scripts/build/build-crosvm.sh
   ```
-  Place `libEGL.dll`, Vulkan-capable emulator `libGLESv2.dll`, `d3dcompiler_47.dll`, `vulkan-1.dll`, and `libslirp-0.dll` next to `build/crosvm-target/release/crosvm.exe`, stage guest files in `guest/crdroid13/`, and run `scripts/launch/launch-crdroid13.ps1`.
+  Place `libEGL.dll`, Vulkan-capable emulator `libGLESv2.dll`, `d3dcompiler_47.dll`, `vulkan-1.dll`, and `libslirp-0.dll` next to `build/crosvm-target/release/crosvm.exe`, stage guest files in `guest/crdroid13/` or `guest/android17/`, and run `scripts/launch/launch-crdroid13.ps1`.
+- **Layout**: `src/` (host VMM, gfxstream, shim & reference), `patches/` (`0001`–`0018`, including DigitalisX64 patches `0016`/`0018`), `scripts/` (`env.sh`, `build/`, `image/`, `launch/`), `docs/` (architecture guide & third-party notices).
 - **License**: **GNU GPLv3** ([LICENSE](LICENSE)); third-party upstream notices are in [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md).
