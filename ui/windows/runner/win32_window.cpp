@@ -33,34 +33,6 @@ int Scale(int source, double scale_factor) {
 
 UINT QueryWindowDpi(HWND hwnd);
 
-LRESULT CALLBACK ChildBorderForwardProc(HWND hwnd,
-                                        UINT msg,
-                                        WPARAM wparam,
-                                        LPARAM lparam) noexcept {
-  auto orig = reinterpret_cast<WNDPROC>(GetPropW(hwnd, kOrigChildProcProp));
-  if (msg == WM_NCHITTEST) {
-    HWND parent = GetParent(hwnd);
-    if (parent && !IsZoomed(parent)) {
-      POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-      ScreenToClient(parent, &pt);
-      RECT rc = {};
-      GetClientRect(parent, &rc);
-      const double scale = static_cast<double>(QueryWindowDpi(parent)) / 96.0;
-      const int border = static_cast<int>(kResizeBorderLogical * scale);
-      if (pt.x < border || pt.x >= (rc.right - rc.left) - border ||
-          pt.y < border || pt.y >= (rc.bottom - rc.top) - border) {
-        return HTTRANSPARENT;
-      }
-    }
-  } else if (msg == WM_NCDESTROY) {
-    RemovePropW(hwnd, kOrigChildProcProp);
-  }
-  if (orig) {
-    return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
-  }
-  return DefWindowProcW(hwnd, msg, wparam, lparam);
-}
-
 UINT QueryWindowDpi(HWND hwnd) {
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
   if (user32) {
@@ -195,6 +167,43 @@ bool Win32Window::Show() {
   return ShowWindow(window_handle_, SW_SHOWNORMAL) != 0;
 }
 
+LRESULT CALLBACK Win32Window::ChildBorderForwardProc(
+    HWND const hwnd,
+    UINT const msg,
+    WPARAM const wparam,
+    LPARAM const lparam) noexcept {
+  auto orig = reinterpret_cast<WNDPROC>(GetPropW(hwnd, kOrigChildProcProp));
+  if (msg == WM_NCHITTEST) {
+    HWND parent = GetParent(hwnd);
+    if (parent && !IsZoomed(parent)) {
+      POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      ScreenToClient(parent, &pt);
+      RECT rc = {};
+      GetClientRect(parent, &rc);
+      const double scale = static_cast<double>(QueryWindowDpi(parent)) / 96.0;
+      const int border = static_cast<int>(kResizeBorderLogical * scale);
+      if (pt.x < border || pt.x >= (rc.right - rc.left) - border ||
+          pt.y < border || pt.y >= (rc.bottom - rc.top) - border) {
+        return HTTRANSPARENT;
+      }
+    }
+  } else if (msg == WM_KEYDOWN || msg == WM_KEYUP) {
+    HWND parent = GetParent(hwnd);
+    if (Win32Window* that = parent ? GetThisFromHandle(parent) : nullptr) {
+      HWND target = that->key_forward_target_;
+      if (target && IsWindow(target)) {
+        PostMessageW(target, msg, wparam, lparam);
+      }
+    }
+  } else if (msg == WM_NCDESTROY) {
+    RemovePropW(hwnd, kOrigChildProcProp);
+  }
+  if (orig) {
+    return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+  }
+  return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
 LRESULT CALLBACK Win32Window::WndProc(HWND const window,
                                       UINT const message,
                                       WPARAM const wparam,
@@ -320,6 +329,13 @@ LRESULT Win32Window::MessageHandler(HWND hwnd,
       }
       return 0;
 
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+      if (key_forward_target_ != nullptr && IsWindow(key_forward_target_)) {
+        PostMessageW(key_forward_target_, message, wparam, lparam);
+      }
+      break;
+
     case WM_DWMCOLORIZATIONCOLORCHANGED:
       UpdateTheme(hwnd);
       return 0;
@@ -353,7 +369,7 @@ void Win32Window::SetChildContent(HWND content) {
   if (!GetPropW(content, kOrigChildProcProp)) {
     LONG_PTR prev_proc = SetWindowLongPtrW(
         content, GWLP_WNDPROC,
-        reinterpret_cast<LONG_PTR>(ChildBorderForwardProc));
+        reinterpret_cast<LONG_PTR>(Win32Window::ChildBorderForwardProc));
     if (prev_proc != 0) {
       SetPropW(content, kOrigChildProcProp, reinterpret_cast<HANDLE>(prev_proc));
     }
@@ -380,6 +396,10 @@ void Win32Window::SetTitlebarReserveLogical(double width_logical) {
   if (width_logical >= 0.0 && width_logical <= 600.0) {
     titlebar_reserve_logical_ = width_logical;
   }
+}
+
+void Win32Window::SetKeyForwardTarget(HWND target) {
+  key_forward_target_ = target;
 }
 
 HWND Win32Window::GetHandle() {

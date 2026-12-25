@@ -35,6 +35,7 @@ class Win32Window {
   RECT GetClientArea();
   double GetDpiScale() const;
   void SetTitlebarReserveLogical(double width_logical);
+  void SetKeyForwardTarget(HWND target);
 
  protected:
   virtual LRESULT MessageHandler(HWND window,
@@ -51,6 +52,10 @@ class Win32Window {
                                   UINT const message,
                                   WPARAM const wparam,
                                   LPARAM const lparam) noexcept;
+  static LRESULT CALLBACK ChildBorderForwardProc(HWND const hwnd,
+                                                 UINT const msg,
+                                                 WPARAM const wparam,
+                                                 LPARAM const lparam) noexcept;
   static Win32Window* GetThisFromHandle(HWND const window) noexcept;
   static void UpdateTheme(HWND const window);
   LRESULT HitTestBorderless(HWND hwnd, LPARAM lparam) const noexcept;
@@ -58,6 +63,7 @@ class Win32Window {
   bool quit_on_close_ = false;
   HWND window_handle_ = nullptr;
   HWND child_content_ = nullptr;
+  HWND key_forward_target_ = nullptr;
   double titlebar_reserve_logical_ = 138.0;
 };
 

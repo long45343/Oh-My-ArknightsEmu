@@ -51,9 +51,15 @@ class EmulatorConfig {
     this.displayR = 60,
     this.adbPort = 6520,
     this.keymapEnabled = false,
-    this.keymapPath = '',
+    this.keymapPath = defaultKeymapPath,
+    this.hudVisible = true,
+    this.hudOpacity = 0.55,
+    this.recordFps = 60,
+    this.recordBitrateMbps = 16,
     this.railCollapsed = false,
   });
+
+  static const String defaultKeymapPath = r'profiles\arknights.json';
 
   final int instanceId;
   final String profileId;
@@ -67,6 +73,10 @@ class EmulatorConfig {
   final int adbPort;
   final bool keymapEnabled;
   final String keymapPath;
+  final bool hudVisible;
+  final double hudOpacity;
+  final int recordFps;
+  final int recordBitrateMbps;
   final bool railCollapsed;
 
   VmProfile get profile => VmProfile.byId(profileId);
@@ -95,6 +105,10 @@ class EmulatorConfig {
     int? adbPort,
     bool? keymapEnabled,
     String? keymapPath,
+    bool? hudVisible,
+    double? hudOpacity,
+    int? recordFps,
+    int? recordBitrateMbps,
     bool? railCollapsed,
   }) {
     return EmulatorConfig(
@@ -110,6 +124,10 @@ class EmulatorConfig {
       adbPort: adbPort ?? this.adbPort,
       keymapEnabled: keymapEnabled ?? this.keymapEnabled,
       keymapPath: keymapPath ?? this.keymapPath,
+      hudVisible: hudVisible ?? this.hudVisible,
+      hudOpacity: hudOpacity ?? this.hudOpacity,
+      recordFps: recordFps ?? this.recordFps,
+      recordBitrateMbps: recordBitrateMbps ?? this.recordBitrateMbps,
       railCollapsed: railCollapsed ?? this.railCollapsed,
     );
   }
@@ -128,11 +146,20 @@ class EmulatorConfig {
       'adbPort': adbPort,
       'keymapEnabled': keymapEnabled,
       'keymapPath': keymapPath,
+      'hudVisible': hudVisible,
+      'hudOpacity': hudOpacity,
+      'recordFps': recordFps,
+      'recordBitrateMbps': recordBitrateMbps,
       'railCollapsed': railCollapsed,
     };
   }
 
   factory EmulatorConfig.fromJson(Map<String, dynamic> json) {
+    final rawKeymapPath = (json['keymapPath'] as String?)?.trim() ?? '';
+    final rawHudOpacity = (json['hudOpacity'] as num?)?.toDouble() ?? 0.55;
+    final rawRecordFps = (json['recordFps'] as num?)?.toInt() ?? 60;
+    final rawBitrate = (json['recordBitrateMbps'] as num?)?.toInt() ?? 16;
+
     return EmulatorConfig(
       instanceId: (json['instanceId'] as num?)?.toInt() ?? 0,
       profileId: (json['profileId'] as String?) ?? 'crdroid13',
@@ -145,7 +172,11 @@ class EmulatorConfig {
       displayR: (json['displayR'] as num?)?.toInt() ?? 60,
       adbPort: (json['adbPort'] as num?)?.toInt() ?? 6520,
       keymapEnabled: (json['keymapEnabled'] as bool?) ?? false,
-      keymapPath: (json['keymapPath'] as String?) ?? '',
+      keymapPath: rawKeymapPath.isEmpty ? defaultKeymapPath : rawKeymapPath,
+      hudVisible: (json['hudVisible'] as bool?) ?? true,
+      hudOpacity: rawHudOpacity.clamp(0.2, 0.95).toDouble(),
+      recordFps: rawRecordFps == 30 ? 30 : 60,
+      recordBitrateMbps: rawBitrate.clamp(4, 48).toInt(),
       railCollapsed: (json['railCollapsed'] as bool?) ?? false,
     );
   }
@@ -154,11 +185,14 @@ class EmulatorConfig {
     return '$repoRoot\\cache\\lae_ui_config.json';
   }
 
-  static Future<EmulatorConfig> loadFromDisk(String repoRoot) async {
-    if (repoRoot.isEmpty) return const EmulatorConfig();
+  static Future<EmulatorConfig> loadFromDisk(
+    String repoRoot, {
+    int defaultMemMb = 8192,
+  }) async {
+    if (repoRoot.isEmpty) return EmulatorConfig(memMb: defaultMemMb);
     try {
       final file = File(configFilePath(repoRoot));
-      if (!await file.exists()) return const EmulatorConfig();
+      if (!await file.exists()) return EmulatorConfig(memMb: defaultMemMb);
       final raw = await file.readAsString();
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) {
@@ -167,7 +201,7 @@ class EmulatorConfig {
     } catch (_) {
       // Fall back to defaults on corrupt or unreadable config.
     }
-    return const EmulatorConfig();
+    return EmulatorConfig(memMb: defaultMemMb);
   }
 
   Future<void> saveToDisk(String repoRoot) async {

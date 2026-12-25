@@ -15,6 +15,9 @@ class EnvironmentInfo {
     this.hasMuMuManager = false,
     this.hasCrdroid13 = false,
     this.hasAndroid17 = false,
+    this.hasWhpx = true,
+    this.isPortable = false,
+    this.hostRamMb = 16384,
   });
 
   final String repoRoot;
@@ -25,6 +28,9 @@ class EnvironmentInfo {
   final bool hasMuMuManager;
   final bool hasCrdroid13;
   final bool hasAndroid17;
+  final bool hasWhpx;
+  final bool isPortable;
+  final int hostRamMb;
 
   bool hasProfileImage(String profileId) {
     if (profileId == 'crdroid13') return hasCrdroid13;
@@ -42,6 +48,9 @@ class EnvironmentInfo {
       hasMuMuManager: (map['hasMuMuManager'] as bool?) ?? false,
       hasCrdroid13: (map['hasCrdroid13'] as bool?) ?? false,
       hasAndroid17: (map['hasAndroid17'] as bool?) ?? false,
+      hasWhpx: (map['hasWhpx'] as bool?) ?? true,
+      isPortable: (map['isPortable'] as bool?) ?? false,
+      hostRamMb: (map['hostRamMb'] as num?)?.toInt() ?? 16384,
     );
   }
 }
@@ -109,6 +118,42 @@ class ScreenshotResult {
   final int width;
   final int height;
   final String error;
+}
+
+class RecordingStatus {
+  const RecordingStatus({
+    this.ok = true,
+    this.recording = false,
+    this.elapsedMs = 0,
+    this.framesWritten = 0,
+    this.width = 0,
+    this.height = 0,
+    this.outputPath = '',
+    this.error = '',
+  });
+
+  final bool ok;
+  final bool recording;
+  final int elapsedMs;
+  final int framesWritten;
+  final int width;
+  final int height;
+  final String outputPath;
+  final String error;
+
+  factory RecordingStatus.fromMap(Map<Object?, Object?>? map) {
+    if (map == null) return const RecordingStatus(ok: false);
+    return RecordingStatus(
+      ok: (map['ok'] as bool?) ?? true,
+      recording: (map['recording'] as bool?) ?? false,
+      elapsedMs: (map['elapsedMs'] as num?)?.toInt() ?? 0,
+      framesWritten: (map['framesWritten'] as num?)?.toInt() ?? 0,
+      width: (map['width'] as num?)?.toInt() ?? 0,
+      height: (map['height'] as num?)?.toInt() ?? 0,
+      outputPath: (map['outputPath'] as String?) ?? '',
+      error: (map['error'] as String?) ?? '',
+    );
+  }
 }
 
 class LaeBridge {
@@ -326,6 +371,74 @@ class LaeBridge {
 
   Future<String?> pickApkFile() async {
     return _channel.invokeMethod<String>('pickApkFile');
+  }
+
+  Future<bool> openFolder(String path) async {
+    return await _channel.invokeMethod<bool>('openFolder', {'path': path}) ??
+        false;
+  }
+
+  Future<bool> isGamepadConnected() async {
+    return await _channel.invokeMethod<bool>('isGamepadConnected') ?? false;
+  }
+
+  Future<RecordingStatus> startRecording({
+    required int instanceId,
+    required String outputPath,
+    required int fps,
+    required int bitrateMbps,
+  }) async {
+    final res = await _channel.invokeMethod<Map<Object?, Object?>>(
+      'startRecording',
+      {
+        'instanceId': instanceId,
+        'outputPath': outputPath,
+        'fps': fps,
+        'bitrateMbps': bitrateMbps,
+      },
+    );
+    return RecordingStatus.fromMap(res);
+  }
+
+  Future<RecordingStatus> stopRecording() async {
+    final res = await _channel.invokeMethod<Map<Object?, Object?>>(
+      'stopRecording',
+    );
+    return RecordingStatus.fromMap(res);
+  }
+
+  Future<RecordingStatus> getRecordingStatus() async {
+    final res = await _channel.invokeMethod<Map<Object?, Object?>>(
+      'getRecordingStatus',
+    );
+    return RecordingStatus.fromMap(res);
+  }
+
+  Future<int> startShmTexture({
+    required int instanceId,
+    int fps = 30,
+  }) async {
+    return await _channel.invokeMethod<int>(
+          'startShmTexture',
+          {'instanceId': instanceId, 'fps': fps},
+        ) ??
+        -1;
+  }
+
+  Future<void> stopShmTexture() async {
+    await _channel.invokeMethod<void>('stopShmTexture');
+  }
+
+  Future<void> updateHudOverlay({
+    required List<Map<String, dynamic>> items,
+    required double opacity,
+    required bool visible,
+  }) async {
+    await _channel.invokeMethod<void>('updateHudOverlay', {
+      'items': items,
+      'opacity': opacity,
+      'visible': visible,
+    });
   }
 
   void dispose() {

@@ -4,6 +4,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <wincodec.h>
+#include <xinput.h>
 
 #include <algorithm>
 #include <chrono>
@@ -724,13 +725,31 @@ void LaeBridge::SharedState::PostToUi(std::function<void()> fn) {
 }
 
 LaeBridge::LaeBridge(Win32Window* host_window,
-                     flutter::BinaryMessenger* messenger)
-    : host_window_(host_window), shared_(std::make_shared<SharedState>()) {
+                     flutter::BinaryMessenger* messenger,
+                     flutter::TextureRegistrar* texture_registrar)
+    : host_window_(host_window),
+      shared_(std::make_shared<SharedState>()),
+      recorder_(std::make_shared<LaeRecorder>()),
+      recorder_op_mutex_(std::make_shared<std::mutex>()),
+      shm_texture_(std::make_unique<LaeShmTexture>(texture_registrar)),
+      hud_overlay_(std::make_unique<LaeHudOverlay>()) {
   HWND hwnd = host_window_->GetHandle();
   shared_->hwnd.store(hwnd);
 
+  std::wstring repo_root = FindRepoRoot();
+  if (!repo_root.empty() &&
+      GetEnvironmentVariableW(L"ADB_VENDOR_KEYS", nullptr, 0) == 0) {
+    std::wstring adbkey = JoinPath(repo_root, L"bin\\adbkey");
+    if (PathExists(adbkey)) {
+      SetEnvironmentVariableW(L"ADB_VENDOR_KEYS", adbkey.c_str());
+    }
+  }
+
   DragAcceptFiles(hwnd, TRUE);
   ApplyTheme(true);
+  if (hud_overlay_ && hwnd) {
+    hud_overlay_->Create(hwnd);
+  }
 
   channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -756,6 +775,10 @@ void LaeBridge::ShutdownForDestroy() {
     return;
   }
 
+  if (host_window_) {
+    host_window_->SetKeyForwardTarget(nullptr);
+  }
+
   HWND hwnd = shared_->hwnd.load();
   if (hwnd && shutdown_timer_id_ != 0) {
     KillTimer(hwnd, shutdown_timer_id_);
@@ -765,6 +788,21 @@ void LaeBridge::ShutdownForDestroy() {
   if (tooltip_hwnd_) {
     DestroyWindow(tooltip_hwnd_);
     tooltip_hwnd_ = nullptr;
+  }
+
+  if (hud_overlay_) {
+    hud_overlay_->Destroy();
+    hud_overlay_.reset();
+  }
+
+  if (shm_texture_) {
+    shm_texture_->Stop();
+    shm_texture_.reset();
+  }
+
+  if (recorder_ && recorder_op_mutex_) {
+    std::lock_guard<std::mutex> lock(*recorder_op_mutex_);
+    recorder_->Stop();
   }
 
   {
@@ -861,10 +899,17 @@ bool LaeBridge::HandleWindowMessage(HWND hwnd,
     case WM_SIZE:
       HideNativeTooltip();
       NotifyMaximizedState();
-      if (wparam != SIZE_MINIMIZED && show_vm_ && IsVmRunning()) {
-        if (!SyncCrosvmRectDirect(false, true)) {
-          QueueCurrentRect(false, true);
+      if (wparam == SIZE_MINIMIZED) {
+        if (hud_overlay_) {
+          hud_overlay_->SetVisible(false);
         }
+      } else {
+        if (show_vm_ && IsVmRunning()) {
+          if (!SyncCrosvmRectDirect(false, true)) {
+            QueueCurrentRect(false, true);
+          }
+        }
+        SyncHudOverlayState();
       }
       return false;
 
@@ -894,15 +939,30 @@ bool LaeBridge::HandleWindowMessage(HWND hwnd,
           PostMessageW(child, WM_EXITSIZEMOVE, 0, 0);
         }
       }
+      SyncHudOverlayState();
       return false;
 
     case WM_MOVE:
       HideNativeTooltip();
+      SyncHudOverlayState();
+      return false;
+
+    case WM_SHOWWINDOW:
+      if (wparam == FALSE) {
+        if (hud_overlay_) {
+          hud_overlay_->SetVisible(false);
+        }
+      } else {
+        SyncHudOverlayState();
+      }
       return false;
 
     case WM_ACTIVATE:
       if (LOWORD(wparam) == WA_INACTIVE) {
         HideNativeTooltip();
+        if (HWND child = ResolveCrosvmHwnd()) {
+          PostMessageW(child, WM_ACTIVATE, WA_INACTIVE, 0);
+        }
       }
       return false;
 
@@ -911,6 +971,7 @@ bool LaeBridge::HandleWindowMessage(HWND hwnd,
         HWND created = reinterpret_cast<HWND>(lparam);
         if (created && created != host_window_->GetChildContent()) {
           crosvm_hwnd_ = created;
+          UpdateKeyForwardTarget();
         }
         if (!show_vm_) {
           auto state = shared_;
@@ -1193,11 +1254,29 @@ std::wstring LaeBridge::FindRepoRoot() const {
   return L"";
 }
 
+std::wstring LaeBridge::ResolveBinDir(const std::wstring& repo_root) const {
+  if (repo_root.empty()) {
+    return L"";
+  }
+  std::wstring portable_bin = JoinPath(repo_root, L"bin");
+  if (PathExists(JoinPath(portable_bin, L"crosvm.exe"))) {
+    return portable_bin;
+  }
+  return JoinPath(repo_root, L"build\\crosvm-target\\release");
+}
+
 std::wstring LaeBridge::FindAdbExe(const std::wstring& repo_root) const {
   wchar_t env_adb[MAX_PATH] = {};
   DWORD env_len = GetEnvironmentVariableW(L"ADB_EXE", env_adb, MAX_PATH);
   if (env_len > 0 && env_len < MAX_PATH && PathExists(env_adb)) {
     return std::wstring(env_adb);
+  }
+
+  if (!repo_root.empty()) {
+    std::wstring portable_adb = JoinPath(repo_root, L"bin\\adb.exe");
+    if (PathExists(portable_adb)) {
+      return portable_adb;
+    }
   }
 
   wchar_t found[MAX_PATH] = {};
@@ -1228,9 +1307,28 @@ std::wstring LaeBridge::FindAdbExe(const std::wstring& repo_root) const {
 flutter::EncodableMap LaeBridge::GetEnvironmentInfo() const {
   std::wstring repo_root = FindRepoRoot();
   std::wstring adb_exe = FindAdbExe(repo_root);
-  std::wstring release_dir =
-      repo_root.empty() ? L""
-                        : JoinPath(repo_root, L"build\\crosvm-target\\release");
+  std::wstring bin_dir = ResolveBinDir(repo_root);
+  bool is_portable = !repo_root.empty() &&
+                     PathExists(JoinPath(repo_root, L"bin\\crosvm.exe"));
+
+  bool has_crdroid13 =
+      !repo_root.empty() &&
+      (PathExists(JoinPath(repo_root, L"guest\\crdroid13\\crdroid13-disk.img")) ||
+       PathExists(JoinPath(repo_root, L"images\\disk.qcow2")) ||
+       PathExists(JoinPath(repo_root, L"images\\disk.img")));
+
+  wchar_t sys_dir[MAX_PATH] = {};
+  bool has_whpx = false;
+  if (GetSystemDirectoryW(sys_dir, MAX_PATH) > 0) {
+    has_whpx = PathExists(JoinPath(sys_dir, L"winhvplatform.dll"));
+  }
+
+  int64_t host_ram_mb = 0;
+  MEMORYSTATUSEX ms = {};
+  ms.dwLength = sizeof(ms);
+  if (GlobalMemoryStatusEx(&ms)) {
+    host_ram_mb = static_cast<int64_t>(ms.ullTotalPhys / (1024ULL * 1024ULL));
+  }
 
   flutter::EncodableMap info;
   info[flutter::EncodableValue("repoRoot")] =
@@ -1238,22 +1336,25 @@ flutter::EncodableMap LaeBridge::GetEnvironmentInfo() const {
   info[flutter::EncodableValue("adbExe")] =
       flutter::EncodableValue(WideToUtf8(adb_exe));
   info[flutter::EncodableValue("mumuCompatPath")] =
-      flutter::EncodableValue(WideToUtf8(release_dir));
+      flutter::EncodableValue(WideToUtf8(bin_dir));
   info[flutter::EncodableValue("hasCrosvm")] = flutter::EncodableValue(
-      !release_dir.empty() && PathExists(JoinPath(release_dir, L"crosvm.exe")));
+      !bin_dir.empty() && PathExists(JoinPath(bin_dir, L"crosvm.exe")));
   info[flutter::EncodableValue("hasIpcDll")] = flutter::EncodableValue(
-      !release_dir.empty() &&
-      PathExists(
-          JoinPath(release_dir, L"shell\\sdk\\external_renderer_ipc.dll")));
+      !bin_dir.empty() &&
+      PathExists(JoinPath(bin_dir, L"shell\\sdk\\external_renderer_ipc.dll")));
   info[flutter::EncodableValue("hasMuMuManager")] = flutter::EncodableValue(
-      !release_dir.empty() &&
-      PathExists(JoinPath(release_dir, L"shell\\MuMuManager.exe")));
-  info[flutter::EncodableValue("hasCrdroid13")] = flutter::EncodableValue(
-      !repo_root.empty() &&
-      PathExists(JoinPath(repo_root, L"guest\\crdroid13\\crdroid13-disk.img")));
+      !bin_dir.empty() &&
+      PathExists(JoinPath(bin_dir, L"shell\\MuMuManager.exe")));
+  info[flutter::EncodableValue("hasCrdroid13")] =
+      flutter::EncodableValue(has_crdroid13);
   info[flutter::EncodableValue("hasAndroid17")] = flutter::EncodableValue(
       !repo_root.empty() &&
       PathExists(JoinPath(repo_root, L"guest\\android17\\cf-disk17.img")));
+  info[flutter::EncodableValue("isPortable")] =
+      flutter::EncodableValue(is_portable);
+  info[flutter::EncodableValue("hasWhpx")] = flutter::EncodableValue(has_whpx);
+  info[flutter::EncodableValue("hostRamMb")] =
+      flutter::EncodableValue(host_ram_mb);
   return info;
 }
 
@@ -1305,6 +1406,46 @@ void LaeBridge::UpdateFlutterZOrder(bool show_vm) {
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
+void LaeBridge::UpdateKeyForwardTarget() {
+  if (!host_window_) {
+    return;
+  }
+  if (show_vm_ && IsVmRunning()) {
+    host_window_->SetKeyForwardTarget(ResolveCrosvmHwnd());
+  } else {
+    host_window_->SetKeyForwardTarget(nullptr);
+  }
+}
+
+void LaeBridge::SyncHudOverlayState() {
+  if (!hud_overlay_ || !host_window_) {
+    return;
+  }
+  HWND host = host_window_->GetHandle();
+  if (!host || IsIconic(host) || !IsWindowVisible(host)) {
+    hud_overlay_->SetVisible(false);
+    return;
+  }
+  const bool should_show =
+      hud_requested_visible_ && show_vm_ && IsVmRunning() && !shutting_down_;
+  if (!should_show) {
+    hud_overlay_->SetVisible(false);
+    return;
+  }
+  int vx = 0;
+  int vy = 0;
+  int vw = 0;
+  int vh = 0;
+  if (!ComputeViewportPhysicalRect(&vx, &vy, &vw, &vh)) {
+    hud_overlay_->SetVisible(false);
+    return;
+  }
+  RECT rc = {vx, vy, vx + vw, vy + vh};
+  MapWindowPoints(host, nullptr, reinterpret_cast<POINT*>(&rc), 2);
+  hud_overlay_->UpdateBounds(rc);
+  hud_overlay_->SetVisible(true);
+}
+
 HWND LaeBridge::ResolveCrosvmHwnd() {
   if (crosvm_hwnd_ && IsWindow(crosvm_hwnd_)) {
     return crosvm_hwnd_;
@@ -1342,6 +1483,7 @@ bool LaeBridge::SyncCrosvmRectDirect(bool include_visible, bool visible) {
     flags |= visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
   }
   SetWindowPos(child, nullptr, x, y, w, h, flags);
+  UpdateKeyForwardTarget();
   return true;
 }
 
@@ -1561,6 +1703,8 @@ void LaeBridge::StartVm(
   close_on_exit_ = false;
 
   UpdateFlutterZOrder(false);
+  UpdateKeyForwardTarget();
+  SyncHudOverlayState();
 
   int vx = 0;
   int vy = 0;
@@ -1672,15 +1816,24 @@ void LaeBridge::StartVm(
 void LaeBridge::SetViewportState(const flutter::EncodableMap& args) {
   titlebar_h_logical_ = GetDoubleArg(args, "titlebarH", titlebar_h_logical_);
   rail_w_logical_ = GetDoubleArg(args, "railW", rail_w_logical_);
+  const bool prev_show_vm = show_vm_;
   bool show_vm = GetBoolArg(args, "showVm", show_vm_);
   show_vm_ = show_vm;
 
+  if (prev_show_vm && !show_vm_) {
+    if (HWND child = ResolveCrosvmHwnd()) {
+      PostMessageW(child, WM_ACTIVATE, WA_INACTIVE, 0);
+    }
+  }
+
   UpdateFlutterZOrder(show_vm_);
+  UpdateKeyForwardTarget();
   if (IsVmRunning()) {
     if (!SyncCrosvmRectDirect(true, show_vm_)) {
       QueueCurrentRect(true, show_vm_);
     }
   }
+  SyncHudOverlayState();
 }
 
 void LaeBridge::ShutdownVm(bool restart, bool force) {
@@ -1699,6 +1852,21 @@ void LaeBridge::ShutdownVm(bool restart, bool force) {
   }
   show_vm_ = false;
   UpdateFlutterZOrder(false);
+  UpdateKeyForwardTarget();
+  SyncHudOverlayState();
+
+  if (shm_texture_) {
+    shm_texture_->Stop();
+  }
+
+  if (recorder_ && recorder_op_mutex_ && recorder_->GetStatus().recording) {
+    auto rec = recorder_;
+    auto mtx = recorder_op_mutex_;
+    std::thread([rec, mtx]() {
+      std::lock_guard<std::mutex> lock(*mtx);
+      rec->Stop();
+    }).detach();
+  }
 
   if (force) {
     ForceTerminateJob();
@@ -1761,6 +1929,20 @@ void LaeBridge::OnChildExited(DWORD exit_code) {
   show_vm_ = false;
   in_size_move_ = false;
   UpdateFlutterZOrder(false);
+  UpdateKeyForwardTarget();
+  SyncHudOverlayState();
+
+  if (shm_texture_) {
+    shm_texture_->Stop();
+  }
+  if (recorder_ && recorder_op_mutex_ && recorder_->GetStatus().recording) {
+    auto rec = recorder_;
+    auto mtx = recorder_op_mutex_;
+    std::thread([rec, mtx]() {
+      std::lock_guard<std::mutex> lock(*mtx);
+      rec->Stop();
+    }).detach();
+  }
 
   if (should_close && hwnd) {
     DestroyWindow(hwnd);
@@ -1933,6 +2115,229 @@ void LaeBridge::HandlePickApkFile(
   }
 }
 
+bool LaeBridge::OpenFolder(const std::wstring& path) {
+  if (path.empty()) {
+    return false;
+  }
+  EnsureDirectoryRecursive(path);
+  HINSTANCE res = ShellExecuteW(host_window_->GetHandle(), L"open",
+                                path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  return reinterpret_cast<INT_PTR>(res) > 32;
+}
+
+void LaeBridge::HandleStartRecording(
+    const flutter::EncodableMap& args,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (!recorder_ || !recorder_op_mutex_) {
+    result->Error("unavailable", "Recorder not initialized.");
+    return;
+  }
+  int instance_id = GetIntArg(args, "instanceId", active_instance_id_);
+  std::wstring output_path = Utf8ToWide(GetStringArg(args, "outputPath"));
+  int fps = GetIntArg(args, "fps", 60);
+  int bitrate_mbps = GetIntArg(args, "bitrateMbps", 16);
+  if (output_path.empty()) {
+    result->Error("invalid_args", "Missing outputPath.");
+    return;
+  }
+
+  auto state = shared_;
+  auto rec = recorder_;
+  auto mtx = recorder_op_mutex_;
+  auto* raw_result = result.release();
+
+  std::thread([state, rec, mtx, raw_result, instance_id, output_path, fps,
+               bitrate_mbps]() {
+    std::string err;
+    bool ok = false;
+    LaeRecorder::Status status;
+    {
+      std::lock_guard<std::mutex> lock(*mtx);
+      ok = rec->Start(instance_id, output_path, fps, bitrate_mbps, &err);
+      status = rec->GetStatus();
+    }
+    state->PostToUi([raw_result, ok, err, status, output_path]() {
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> res(
+          raw_result);
+      flutter::EncodableMap map;
+      map[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
+      map[flutter::EncodableValue("recording")] =
+          flutter::EncodableValue(status.recording);
+      map[flutter::EncodableValue("elapsedMs")] =
+          flutter::EncodableValue(static_cast<int64_t>(status.elapsed_ms));
+      map[flutter::EncodableValue("framesWritten")] =
+          flutter::EncodableValue(static_cast<int64_t>(status.frames_written));
+      map[flutter::EncodableValue("width")] =
+          flutter::EncodableValue(static_cast<int32_t>(status.width));
+      map[flutter::EncodableValue("height")] =
+          flutter::EncodableValue(static_cast<int32_t>(status.height));
+      map[flutter::EncodableValue("outputPath")] =
+          flutter::EncodableValue(WideToUtf8(
+              status.output_path.empty() ? output_path : status.output_path));
+      map[flutter::EncodableValue("error")] =
+          flutter::EncodableValue(err.empty() ? status.last_error : err);
+      res->Success(flutter::EncodableValue(map));
+    });
+  }).detach();
+}
+
+void LaeBridge::HandleStopRecording(
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (!recorder_ || !recorder_op_mutex_) {
+    flutter::EncodableMap map;
+    map[flutter::EncodableValue("ok")] = flutter::EncodableValue(false);
+    map[flutter::EncodableValue("recording")] = flutter::EncodableValue(false);
+    result->Success(flutter::EncodableValue(map));
+    return;
+  }
+
+  auto state = shared_;
+  auto rec = recorder_;
+  auto mtx = recorder_op_mutex_;
+  auto* raw_result = result.release();
+
+  std::thread([state, rec, mtx, raw_result]() {
+    LaeRecorder::Status status;
+    {
+      std::lock_guard<std::mutex> lock(*mtx);
+      status = rec->Stop();
+    }
+    state->PostToUi([raw_result, status]() {
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> res(
+          raw_result);
+      flutter::EncodableMap map;
+      map[flutter::EncodableValue("ok")] =
+          flutter::EncodableValue(status.last_error.empty());
+      map[flutter::EncodableValue("recording")] =
+          flutter::EncodableValue(status.recording);
+      map[flutter::EncodableValue("elapsedMs")] =
+          flutter::EncodableValue(static_cast<int64_t>(status.elapsed_ms));
+      map[flutter::EncodableValue("framesWritten")] =
+          flutter::EncodableValue(static_cast<int64_t>(status.frames_written));
+      map[flutter::EncodableValue("width")] =
+          flutter::EncodableValue(static_cast<int32_t>(status.width));
+      map[flutter::EncodableValue("height")] =
+          flutter::EncodableValue(static_cast<int32_t>(status.height));
+      map[flutter::EncodableValue("outputPath")] =
+          flutter::EncodableValue(WideToUtf8(status.output_path));
+      map[flutter::EncodableValue("error")] =
+          flutter::EncodableValue(status.last_error);
+      res->Success(flutter::EncodableValue(map));
+    });
+  }).detach();
+}
+
+void LaeBridge::HandleGetRecordingStatus(
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  LaeRecorder::Status status;
+  if (recorder_) {
+    status = recorder_->GetStatus();
+  }
+  flutter::EncodableMap map;
+  map[flutter::EncodableValue("recording")] =
+      flutter::EncodableValue(status.recording);
+  map[flutter::EncodableValue("elapsedMs")] =
+      flutter::EncodableValue(static_cast<int64_t>(status.elapsed_ms));
+  map[flutter::EncodableValue("framesWritten")] =
+      flutter::EncodableValue(static_cast<int64_t>(status.frames_written));
+  map[flutter::EncodableValue("width")] =
+      flutter::EncodableValue(static_cast<int32_t>(status.width));
+  map[flutter::EncodableValue("height")] =
+      flutter::EncodableValue(static_cast<int32_t>(status.height));
+  map[flutter::EncodableValue("outputPath")] =
+      flutter::EncodableValue(WideToUtf8(status.output_path));
+  map[flutter::EncodableValue("error")] =
+      flutter::EncodableValue(status.last_error);
+  result->Success(flutter::EncodableValue(map));
+}
+
+void LaeBridge::HandleStartShmTexture(
+    const flutter::EncodableMap& args,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (!shm_texture_) {
+    result->Success(flutter::EncodableValue(static_cast<int64_t>(-1)));
+    return;
+  }
+  int instance_id = GetIntArg(args, "instanceId", active_instance_id_);
+  int fps = GetIntArg(args, "fps", 30);
+  int64_t tid = shm_texture_->Start(instance_id, fps);
+  result->Success(flutter::EncodableValue(tid));
+}
+
+void LaeBridge::HandleStopShmTexture(
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (shm_texture_) {
+    shm_texture_->Stop();
+  }
+  result->Success(flutter::EncodableValue(true));
+}
+
+void LaeBridge::HandleUpdateHudOverlay(const flutter::EncodableMap& args) {
+  if (!hud_overlay_) {
+    return;
+  }
+  hud_requested_visible_ = GetBoolArg(args, "visible", false);
+  double opacity = GetDoubleArg(args, "opacity", 0.55);
+
+  std::vector<LaeHudOverlay::HudItem> items;
+  auto it = args.find(flutter::EncodableValue("items"));
+  if (it != args.end()) {
+    if (const auto* list = std::get_if<flutter::EncodableList>(&it->second)) {
+      items.reserve(list->size());
+      for (const auto& entry : *list) {
+        const auto* m = std::get_if<flutter::EncodableMap>(&entry);
+        if (!m) {
+          continue;
+        }
+        LaeHudOverlay::HudItem item;
+        item.kind = Utf8ToWide(GetStringArg(*m, "kind", "tap"));
+        std::string key_label = GetStringArg(*m, "keyLabel");
+        if (key_label.empty()) {
+          key_label = GetStringArg(*m, "key_label");
+        }
+        item.key_label = Utf8ToWide(key_label);
+        item.caption = Utf8ToWide(GetStringArg(*m, "caption"));
+        item.x = static_cast<float>(GetDoubleArg(*m, "x", 0.0));
+        item.y = static_cast<float>(GetDoubleArg(*m, "y", 0.0));
+        item.x2 = static_cast<float>(GetDoubleArg(*m, "x2", 0.0));
+        item.y2 = static_cast<float>(GetDoubleArg(*m, "y2", 0.0));
+        item.radius = static_cast<float>(GetDoubleArg(*m, "radius", 0.0));
+        items.push_back(std::move(item));
+      }
+    }
+  }
+
+  hud_overlay_->SetItems(std::move(items), static_cast<float>(opacity));
+  SyncHudOverlayState();
+}
+
+bool LaeBridge::IsGamepadConnected() const {
+  using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+  static XInputGetStateFn s_xinput_get_state = nullptr;
+  static bool s_loaded = false;
+  if (!s_loaded) {
+    s_loaded = true;
+    HMODULE mod = LoadLibraryW(L"xinput1_4.dll");
+    if (!mod) {
+      mod = LoadLibraryW(L"xinput9_1_0.dll");
+    }
+    if (mod) {
+      s_xinput_get_state = reinterpret_cast<XInputGetStateFn>(
+          GetProcAddress(mod, "XInputGetState"));
+    }
+  }
+  if (!s_xinput_get_state) {
+    return false;
+  }
+  for (DWORD idx = 0; idx < 4; ++idx) {
+    XINPUT_STATE state = {};
+    if (s_xinput_get_state(idx, &state) == ERROR_SUCCESS) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void LaeBridge::HandleMethodCall(
     const flutter::MethodCall<flutter::EncodableValue>& call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
@@ -2062,6 +2467,50 @@ void LaeBridge::HandleMethodCall(
 
   if (method == "pickApkFile") {
     HandlePickApkFile(std::move(result));
+    return;
+  }
+
+  if (method == "openFolder" && args) {
+    std::wstring path = Utf8ToWide(GetStringArg(*args, "path"));
+    bool ok = OpenFolder(path);
+    result->Success(flutter::EncodableValue(ok));
+    return;
+  }
+
+  if (method == "isGamepadConnected") {
+    result->Success(flutter::EncodableValue(IsGamepadConnected()));
+    return;
+  }
+
+  if (method == "startRecording" && args) {
+    HandleStartRecording(*args, std::move(result));
+    return;
+  }
+
+  if (method == "stopRecording") {
+    HandleStopRecording(std::move(result));
+    return;
+  }
+
+  if (method == "getRecordingStatus") {
+    HandleGetRecordingStatus(std::move(result));
+    return;
+  }
+
+  if (method == "startShmTexture") {
+    flutter::EncodableMap empty;
+    HandleStartShmTexture(args ? *args : empty, std::move(result));
+    return;
+  }
+
+  if (method == "stopShmTexture") {
+    HandleStopShmTexture(std::move(result));
+    return;
+  }
+
+  if (method == "updateHudOverlay" && args) {
+    HandleUpdateHudOverlay(*args);
+    result->Success(flutter::EncodableValue(true));
     return;
   }
 

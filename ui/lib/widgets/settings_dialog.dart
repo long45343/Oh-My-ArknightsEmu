@@ -16,8 +16,12 @@ class SettingsDialog extends StatefulWidget {
     required this.shmInfo,
     required this.pipeReachable,
     required this.pipeRttMs,
+    required this.gamepadConnected,
     required this.onConfigChanged,
     required this.onKeymapToggled,
+    required this.onOpenKeymapEditor,
+    required this.onOpenScreenshotsFolder,
+    required this.onOpenVideosFolder,
     required this.onRequestRestart,
     required this.onClose,
     required this.onNotify,
@@ -30,8 +34,12 @@ class SettingsDialog extends StatefulWidget {
   final ShmInfo shmInfo;
   final bool pipeReachable;
   final double pipeRttMs;
+  final bool gamepadConnected;
   final ValueChanged<EmulatorConfig> onConfigChanged;
   final ValueChanged<bool> onKeymapToggled;
+  final VoidCallback onOpenKeymapEditor;
+  final VoidCallback onOpenScreenshotsFolder;
+  final VoidCallback onOpenVideosFolder;
   final VoidCallback onRequestRestart;
   final VoidCallback onClose;
   final ValueChanged<String> onNotify;
@@ -230,7 +238,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
           trailing: Win11Dropdown<String>(
             palette: p,
             value: cfg.profileId,
-            options: VmProfile.all.map((prof) {
+            options: VmProfile.all
+                .where((prof) =>
+                    !widget.envInfo.isPortable ||
+                    widget.envInfo.hasProfileImage(prof.id) ||
+                    prof.id == cfg.profileId)
+                .map((prof) {
               final exists = widget.envInfo.hasProfileImage(prof.id);
               final label =
                   exists ? prof.displayName : '${prof.displayName}（未安装）';
@@ -327,6 +340,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
             palette: p,
             value: cfg.memMb,
             options: const [
+              Win11DropdownOption<int>(value: 4096, label: '4 GB（8G 宿主机）'),
               Win11DropdownOption<int>(value: 6144, label: '6 GB'),
               Win11DropdownOption<int>(value: 8192, label: '8 GB（推荐）'),
               Win11DropdownOption<int>(value: 12288, label: '12 GB'),
@@ -454,6 +468,31 @@ class _SettingsDialogState extends State<SettingsDialog> {
 
   Widget _buildInputTab(Win11Palette p) {
     final cfg = widget.config;
+    const opacityPresets = <double>[0.30, 0.55, 0.80];
+    double selectedOpacity = cfg.hudOpacity;
+    bool matchesPreset = false;
+    for (final preset in opacityPresets) {
+      if ((cfg.hudOpacity - preset).abs() < 0.03) {
+        selectedOpacity = preset;
+        matchesPreset = true;
+        break;
+      }
+    }
+    final opacityOptions = <Win11DropdownOption<double>>[
+      const Win11DropdownOption<double>(value: 0.30, label: '30%（柔和）'),
+      const Win11DropdownOption<double>(value: 0.55, label: '55%（推荐）'),
+      const Win11DropdownOption<double>(value: 0.80, label: '80%（醒目）'),
+      if (!matchesPreset)
+        Win11DropdownOption<double>(
+          value: selectedOpacity,
+          label: '${(selectedOpacity * 100).round()}%（自定义）',
+        ),
+    ];
+
+    final profileFileName = cfg.keymapPath.isEmpty
+        ? 'arknights.json'
+        : cfg.keymapPath.split(RegExp(r'[\\/]')).last;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -461,7 +500,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
         Win11SettingsCard(
           palette: p,
           title: '按键映射',
-          subtitle: '启用键盘/手柄到虚拟多点触控的映射',
+          subtitle: '启用键盘/手柄到虚拟多点触控的映射（游戏内按 F1 可快速切换）',
           trailing: Win11ToggleSwitch(
             palette: p,
             value: cfg.keymapEnabled,
@@ -471,22 +510,113 @@ class _SettingsDialogState extends State<SettingsDialog> {
         const SizedBox(height: 8),
         Win11SettingsCard(
           palette: p,
-          title: '默认键位方案',
-          subtitle: '可视化拖拽改键将在 M5.5 阶段接入',
+          title: '游玩时显示键位提示 (HUD)',
+          subtitle: '在画面上显示半透明穿透式键帽提示，不遮挡鼠标点击',
+          trailing: Win11ToggleSwitch(
+            palette: p,
+            value: cfg.hudVisible,
+            onChanged: (v) =>
+                widget.onConfigChanged(cfg.copyWith(hudVisible: v)),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Win11SettingsCard(
+          palette: p,
+          title: '键位提示透明度',
+          subtitle: '调整游玩时键帽浮层的视觉明显程度',
+          trailing: Win11Dropdown<double>(
+            palette: p,
+            value: selectedOpacity,
+            options: opacityOptions,
+            onChanged: (v) =>
+                widget.onConfigChanged(cfg.copyWith(hudOpacity: v)),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Win11SettingsCard(
+          palette: p,
+          title: '可视化键位编辑器',
+          subtitle: '当前方案：$profileFileName · 实时画面拖拽改键并即时生效',
+          trailing: Win11Button(
+            palette: p,
+            label: '打开编辑器',
+            accent: true,
+            onTap: widget.onOpenKeymapEditor,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Win11SettingsCard(
+          palette: p,
+          title: 'XInput 手柄状态',
+          subtitle: '自动识别 Xbox / 兼容 XInput 协议的手柄输入',
           trailing: Text(
-            'arknights.json',
+            widget.gamepadConnected ? '已连接' : '未检测到',
             style: TextStyle(
               fontSize: 12,
               fontFamily: 'Consolas',
-              color: p.textSecondary,
+              color: widget.gamepadConnected ? p.success : p.textSecondary,
             ),
           ),
         ),
         const SizedBox(height: 8),
         Win11SettingsCard(
           palette: p,
-          title: '截图与录屏保存目录',
-          subtitle: '截图：pictures\\  ·  录屏：videos\\\n录屏采用 Win11 WGC + Media Foundation 硬件编码器（M5.5 实现）。',
+          title: '录屏帧率',
+          subtitle: 'Media Foundation 硬件 H.264 编码，最小化时仍可录制',
+          trailing: Win11Dropdown<int>(
+            palette: p,
+            value: cfg.recordFps,
+            options: const [
+              Win11DropdownOption<int>(value: 30, label: '30 fps'),
+              Win11DropdownOption<int>(value: 60, label: '60 fps（推荐）'),
+            ],
+            onChanged: (v) =>
+                widget.onConfigChanged(cfg.copyWith(recordFps: v)),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Win11SettingsCard(
+          palette: p,
+          title: '录屏码率',
+          subtitle: '码率越高画质越清晰，文件体积也相应增大',
+          trailing: Win11Dropdown<int>(
+            palette: p,
+            value: cfg.recordBitrateMbps,
+            options: [
+              const Win11DropdownOption<int>(value: 8, label: '8 Mbps'),
+              const Win11DropdownOption<int>(value: 16, label: '16 Mbps（推荐）'),
+              const Win11DropdownOption<int>(value: 24, label: '24 Mbps'),
+              if (!const [8, 16, 24].contains(cfg.recordBitrateMbps))
+                Win11DropdownOption<int>(
+                  value: cfg.recordBitrateMbps,
+                  label: '${cfg.recordBitrateMbps} Mbps',
+                ),
+            ],
+            onChanged: (v) =>
+                widget.onConfigChanged(cfg.copyWith(recordBitrateMbps: v)),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Win11SettingsCard(
+          palette: p,
+          title: '截图与录屏目录',
+          subtitle: '截图保存至 pictures\\ · 录屏保存至 videos\\',
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Win11Button(
+                palette: p,
+                label: '打开截图目录',
+                onTap: widget.onOpenScreenshotsFolder,
+              ),
+              const SizedBox(width: 6),
+              Win11Button(
+                palette: p,
+                label: '打开录屏目录',
+                onTap: widget.onOpenVideosFolder,
+              ),
+            ],
+          ),
         ),
       ],
     );

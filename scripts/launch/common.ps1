@@ -9,6 +9,8 @@ function Resolve-LongAndroidEmuRoot {
 function Find-AdbExecutable {
     param([string]$RepoRoot)
     if ($env:ADB_EXE -and (Test-Path $env:ADB_EXE)) { return $env:ADB_EXE }
+    $portableAdb = Join-Path $RepoRoot "bin\adb.exe"
+    if (Test-Path $portableAdb) { return $portableAdb }
     $cmd = Get-Command adb.exe -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     $candidates = @(
@@ -56,7 +58,30 @@ function Invoke-LongAndroidVm {
 
     $ErrorActionPreference = "Continue"
     $repoRoot = Resolve-LongAndroidEmuRoot
-    $bin = if ($env:CROSVM_BIN) { $env:CROSVM_BIN } else { Join-Path $repoRoot "build\crosvm-target\release\crosvm.exe" }
+    if (-not $DryRun -and -not (Test-Path "$env:SystemRoot\System32\winhvplatform.dll")) {
+        [Console]::Error.WriteLine("[FATAL] Windows Hypervisor Platform (winhvplatform.dll) not found. Enable 'Windows Hypervisor Platform' in Windows Features and reboot.")
+        exit 1002
+    }
+    $portableBin = Join-Path $repoRoot "bin\crosvm.exe"
+    $bin = if ($env:CROSVM_BIN) {
+        $env:CROSVM_BIN
+    } elseif (Test-Path $portableBin) {
+        $portableBin
+    } else {
+        Join-Path $repoRoot "build\crosvm-target\release\crosvm.exe"
+    }
+    $binDir = Split-Path -Parent $bin
+    if ($binDir -and (Test-Path $binDir)) {
+        if (-not $env:PATH.StartsWith("$binDir;", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $env:PATH = "$binDir;$env:PATH"
+        }
+        if (-not $env:ADB_VENDOR_KEYS) {
+            $adbKey = Join-Path $binDir "adbkey"
+            if (Test-Path $adbKey) {
+                $env:ADB_VENDOR_KEYS = $adbKey
+            }
+        }
+    }
     $logDir = if ($env:LOGDIR) { $env:LOGDIR } else { Join-Path $repoRoot ("logs\{0}" -f $DefaultLogName) }
 
     $env:ANGLE_DEFAULT_PLATFORM = if ($env:ANGLE_DEFAULT_PLATFORM) { $env:ANGLE_DEFAULT_PLATFORM } else { "vulkan" }
@@ -90,20 +115,23 @@ function Invoke-LongAndroidVm {
 
     $cpus = if ($env:CPUS) { $env:CPUS } else { "4" }
     $noSmt = if ($env:LAE_NO_SMT -eq "0") { $false } else { $true }
+    $logicalCount = [Environment]::ProcessorCount
     $cpuAffinity = ""
     if ($env:CPU_AFFINITY -and $env:CPU_AFFINITY -ne "none") {
         $cpuAffinity = $env:CPU_AFFINITY
     } elseif ($env:CPU_AFFINITY -eq "none" -or $env:LAE_PIN_CORES -eq "0") {
         $cpuAffinity = ""
     } elseif ($env:LAE_PIN_CORES -eq "1") {
-        $maxPhys = [Math]::Max(1, [Math]::Floor([Environment]::ProcessorCount / 2))
-        $pinCount = [Math]::Min([int]$cpus, $maxPhys)
-        $pairs = @()
-        for ($i = 0; $i -lt $pinCount; $i++) {
-            $pairs += ("{0}={1}" -f $i, ($i * 2))
+        if ($logicalCount -ge ([int]$cpus * 2)) {
+            $maxPhys = [Math]::Max(1, [Math]::Floor($logicalCount / 2))
+            $pinCount = [Math]::Min([int]$cpus, $maxPhys)
+            $pairs = @()
+            for ($i = 0; $i -lt $pinCount; $i++) {
+                $pairs += ("{0}={1}" -f $i, ($i * 2))
+            }
+            $cpuAffinity = ($pairs -join ":")
         }
-        $cpuAffinity = ($pairs -join ":")
-    } elseif ($cpus -eq "4") {
+    } elseif ($cpus -eq "4" -and $logicalCount -ge 8) {
         $cpuAffinity = "0=0:1=2:2=4:3=6"
     }
     $glTransport = if ($env:GLTRANSPORT) { $env:GLTRANSPORT } else { "virtio-gpu-asg" }
@@ -167,8 +195,9 @@ function Invoke-LongAndroidVm {
         $gpuArg = "$gpuArg,renderer-features=$rendererFeatures"
     }
 
+    $logLevel = if ($env:CROSVM_LOG_LEVEL) { $env:CROSVM_LOG_LEVEL } else { "info" }
     $crosvmArgs = @(
-        "--log-level", "debug", "run-mp",
+        "--log-level", $logLevel, "run-mp",
         "--cpus", $cpus, "--mem", $memMb
     )
     if ($noSmt) {

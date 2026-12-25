@@ -1,5 +1,7 @@
 #include "flutter_window.h"
 
+#include <flutter/plugin_registrar_windows.h>
+
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -24,8 +26,14 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  auto* plugin_registrar =
+      flutter::PluginRegistrarManager::GetInstance()
+          ->GetRegistrar<flutter::PluginRegistrarWindows>(
+              flutter_controller_->engine()->GetRegistrarForPlugin("LaeBridge"));
+
   lae_bridge_ = std::make_unique<LaeBridge>(
-      this, flutter_controller_->engine()->messenger());
+      this, flutter_controller_->engine()->messenger(),
+      plugin_registrar ? plugin_registrar->texture_registrar() : nullptr);
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();

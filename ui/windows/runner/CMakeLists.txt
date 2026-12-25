@@ -4,6 +4,9 @@ project(runner LANGUAGES CXX)
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "lae_bridge.cpp"
+  "lae_hud_overlay.cpp"
+  "lae_recorder.cpp"
+  "lae_shm_texture.cpp"
   "main.cpp"
   "utils.cpp"
   "win32_window.cpp"
@@ -26,11 +29,15 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 target_link_libraries(${BINARY_NAME} PRIVATE
   flutter
   flutter_wrapper_app
+  flutter_wrapper_plugin
   "dwmapi.lib"
   "windowscodecs.lib"
   "ole32.lib"
   "comdlg32.lib"
   "shell32.lib"
+  "mfplat.lib"
+  "mfreadwrite.lib"
+  "mfuuid.lib"
 )
 
 target_include_directories(${BINARY_NAME} PRIVATE

@@ -7,6 +7,7 @@
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
+#include <flutter/texture_registrar.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -18,6 +19,10 @@
 #include <string>
 #include <thread>
 
+#include "lae_hud_overlay.h"
+#include "lae_recorder.h"
+#include "lae_shm_texture.h"
+
 class Win32Window;
 
 constexpr UINT WM_LAE_CHILD_EXITED = WM_APP + 10;
@@ -25,7 +30,9 @@ constexpr UINT WM_LAE_POST_CALLBACK = WM_APP + 11;
 
 class LaeBridge {
  public:
-  LaeBridge(Win32Window* host_window, flutter::BinaryMessenger* messenger);
+  LaeBridge(Win32Window* host_window,
+            flutter::BinaryMessenger* messenger,
+            flutter::TextureRegistrar* texture_registrar);
   ~LaeBridge();
 
   // Returns true if message was fully handled and |out_result| should be returned.
@@ -95,8 +102,25 @@ class LaeBridge {
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void HandlePickApkFile(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleStartRecording(
+      const flutter::EncodableMap& args,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleStopRecording(
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleGetRecordingStatus(
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleStartShmTexture(
+      const flutter::EncodableMap& args,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleStopShmTexture(
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleUpdateHudOverlay(const flutter::EncodableMap& args);
+  bool OpenFolder(const std::wstring& path);
+  bool IsGamepadConnected() const;
 
   void UpdateFlutterZOrder(bool show_vm);
+  void UpdateKeyForwardTarget();
+  void SyncHudOverlayState();
   HWND ResolveCrosvmHwnd();
   bool SyncCrosvmRectDirect(bool include_visible, bool visible);
   void EnforceAspectRatioOnSizing(HWND hwnd, WPARAM edge, LPARAM lparam);
@@ -109,6 +133,7 @@ class LaeBridge {
   bool IsVmRunning() const;
   bool ComputeViewportPhysicalRect(int* out_x, int* out_y, int* out_w, int* out_h) const;
   std::wstring FindRepoRoot() const;
+  std::wstring ResolveBinDir(const std::wstring& repo_root) const;
   std::wstring FindAdbExe(const std::wstring& repo_root) const;
   void InvokeDart(const std::string& method, const flutter::EncodableValue& arg);
   void NotifyMaximizedState();
@@ -139,6 +164,12 @@ class LaeBridge {
   HWND tooltip_hwnd_ = nullptr;
   std::wstring tooltip_text_;
   bool tooltip_dark_ = true;
+
+  std::shared_ptr<LaeRecorder> recorder_;
+  std::shared_ptr<std::mutex> recorder_op_mutex_;
+  std::unique_ptr<LaeShmTexture> shm_texture_;
+  std::unique_ptr<LaeHudOverlay> hud_overlay_;
+  bool hud_requested_visible_ = false;
 };
 
 #endif  // RUNNER_LAE_BRIDGE_H_
