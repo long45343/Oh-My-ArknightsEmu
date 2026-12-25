@@ -13,9 +13,13 @@ use euclid::size2;
 use sync::Mutex;
 use winapi::shared::windef::RECT;
 use winapi::um::winuser::AdjustWindowRectEx;
+use winapi::um::winuser::GetClientRect;
 use winapi::um::winuser::GetWindowLongW;
 use winapi::um::winuser::GWL_EXSTYLE;
 use winapi::um::winuser::GWL_STYLE;
+use winapi::um::winuser::SWP_NOACTIVATE;
+use winapi::um::winuser::SWP_NOMOVE;
+use winapi::um::winuser::SWP_NOSIZE;
 use winapi::um::winuser::SWP_NOZORDER;
 use winapi::um::winuser::SWP_SHOWWINDOW;
 
@@ -84,6 +88,35 @@ impl NoopWindowManager {
         unsafe { AdjustWindowRectEx(&mut r, style, 0, ex_style) };
         let window_w = r.right - r.left;
         let window_h = r.bottom - r.top;
+
+        if window.is_child() {
+            *self.initial_pos_applied.lock() = true;
+            let current = window.get_client_rect()?;
+            if current.size.width <= 1 || current.size.height <= 1 {
+                let mut pr = RECT {
+                    left: 0,
+                    top: 0,
+                    right: client_w,
+                    bottom: client_h,
+                };
+                // SAFETY: `window.parent_hwnd()` was validated with `IsWindow` on creation.
+                unsafe {
+                    GetClientRect(window.parent_hwnd(), &mut pr);
+                }
+                let pw = (pr.right - pr.left).max(1);
+                let ph = (pr.bottom - pr.top).max(1);
+                window.set_pos(
+                    &Rect::new(point2(0, 0), size2(pw, ph)),
+                    SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+            } else {
+                window.set_pos(
+                    &Rect::new(point2(0, 0), current.size),
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+            }
+            return Ok(());
+        }
 
         let first_time = {
             let mut applied = self.initial_pos_applied.lock();

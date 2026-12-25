@@ -310,6 +310,7 @@ pub(crate) trait BasicWindow {
 /// (2) Dropping the `GuiWindow` object before the underlying window is completely gone.
 pub struct GuiWindow {
     hwnd: HWND,
+    parent_hwnd: HWND,
     scanout_id: u32,
     size_move_loop_state: SizeMoveLoopState,
 }
@@ -323,26 +324,41 @@ impl GuiWindow {
         class_name: &str,
         title: &str,
         dw_style: DWORD,
+        hwnd_parent: HWND,
+        initial_pos: (i32, i32),
         initial_window_size: &Size2D<i32, HostWindowSpace>,
     ) -> Result<Self> {
-        info!("Creating GUI window for scanout {}", scanout_id);
+        info!(
+            "Creating GUI window for scanout {} (parent={:p})",
+            scanout_id, hwnd_parent
+        );
 
         let hwnd = create_sys_window(
             get_current_module_handle(),
             class_name,
             title,
             dw_style,
-            /* hwnd_parent */ null_mut(),
+            hwnd_parent,
+            initial_pos,
             initial_window_size,
         )
         .context("When creating GuiWindow")?;
         let window = Self {
             hwnd,
+            parent_hwnd: hwnd_parent,
             scanout_id,
             size_move_loop_state: SizeMoveLoopState::new(),
         };
         window.register_touch();
         Ok(window)
+    }
+
+    pub fn parent_hwnd(&self) -> HWND {
+        self.parent_hwnd
+    }
+
+    pub fn is_child(&self) -> bool {
+        !self.parent_hwnd.is_null()
     }
 
     pub fn scanout_id(&self) -> u32 {
@@ -799,6 +815,7 @@ impl MessageOnlyWindow {
                 title,
                 /* dw_style */ 0,
                 HWND_MESSAGE,
+                (0, 0),
                 /* initial_window_size */ &size2(0, 0),
             )
             .context(CONTEXT_MESSAGE)?,
@@ -850,6 +867,7 @@ fn create_sys_window(
     title: &str,
     dw_style: DWORD,
     hwnd_parent: HWND,
+    initial_pos: (i32, i32),
     initial_window_size: &Size2D<i32, HostWindowSpace>,
 ) -> Result<HWND> {
     // SAFETY:
@@ -860,8 +878,8 @@ fn create_sys_window(
             win32_wide_string(class_name).as_ptr(),
             win32_wide_string(title).as_ptr(),
             dw_style,
-            /* x */ 0,
-            /* y */ 0,
+            initial_pos.0,
+            initial_pos.1,
             initial_window_size.width,
             initial_window_size.height,
             hwnd_parent,

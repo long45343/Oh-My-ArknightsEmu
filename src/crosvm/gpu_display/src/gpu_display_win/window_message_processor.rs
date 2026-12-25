@@ -84,6 +84,10 @@ pub(crate) const WM_USER_HOST_VIEWPORT_CHANGE_INTERNAL: UINT = WM_USER + 1;
 /// destructing the message.
 pub(crate) const WM_USER_HANDLE_DISPLAY_MESSAGE_INTERNAL: UINT = WM_USER + 2;
 
+/// Thread message for handling control pipe JSON commands on the WndProc thread.
+/// `lParam` is a heap-allocated `ControlRequest` transferred to the receiver.
+pub(crate) const WM_USER_HANDLE_CONTROL_COMMAND_INTERNAL: UINT = WM_USER + 3;
+
 /// Struct for resources used for Surface creation.
 pub struct SurfaceResources {
     pub display_event_dispatcher: DisplayEventDispatcher,
@@ -165,6 +169,14 @@ impl WindowMessageProcessor {
 
     pub fn surface_id(&self) -> u32 {
         self.surface.surface_id()
+    }
+
+    pub fn window(&self) -> &GuiWindow {
+        self.window_resources.window()
+    }
+
+    pub fn virtual_display_size(&self) -> (u32, u32) {
+        self.surface.virtual_display_size()
     }
 
     /// Drops the associated `Surface` and turns `self` back into `WindowResources`. This also hides

@@ -6,6 +6,8 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -27,8 +29,14 @@ struct Connection {
     HANDLE hAckEvent = nullptr;
     HANDLE hProducerProc = nullptr;
     uint32_t producerPid = 0;
+    std::mutex pipeMutex;
+    HANDLE hCtrlPipe = INVALID_HANDLE_VALUE;
 
     ~Connection() {
+        if (hCtrlPipe != INVALID_HANDLE_VALUE) {
+            CloseHandle(hCtrlPipe);
+            hCtrlPipe = INVALID_HANDLE_VALUE;
+        }
         if (hdr) {
             UnmapViewOfFile(hdr);
             hdr = nullptr;
@@ -90,6 +98,78 @@ inline uint64_t readU64(const volatile uint64_t* ptr) {
 
 inline void writeU64(volatile uint64_t* ptr, uint64_t value) {
     InterlockedExchange64(reinterpret_cast<volatile LONG64*>(ptr), static_cast<LONG64>(value));
+}
+
+bool sendControlCommand(Connection& conn, const char* jsonLine) {
+    if (!jsonLine) {
+        return false;
+    }
+    const size_t len = std::strlen(jsonLine);
+    if (len == 0) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(conn.pipeMutex);
+    wchar_t pipeName[128] = {};
+    if (lae_shm_format_ctrl_pipe_name(pipeName, 128, conn.index) < 0) {
+        return false;
+    }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (conn.hCtrlPipe == INVALID_HANDLE_VALUE) {
+            conn.hCtrlPipe = CreateFileW(pipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                         OPEN_EXISTING, 0, nullptr);
+            if (conn.hCtrlPipe == INVALID_HANDLE_VALUE) {
+                return false;
+            }
+        }
+
+        DWORD written = 0;
+        BOOL writeOk =
+            WriteFile(conn.hCtrlPipe, jsonLine, static_cast<DWORD>(len), &written, nullptr);
+        if (!writeOk || written != static_cast<DWORD>(len)) {
+            DWORD err = GetLastError();
+            CloseHandle(conn.hCtrlPipe);
+            conn.hCtrlPipe = INVALID_HANDLE_VALUE;
+            if (err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA ||
+                err == ERROR_PIPE_NOT_CONNECTED) {
+                continue;
+            }
+            return false;
+        }
+
+        char resp[512] = {};
+        size_t pos = 0;
+        bool readFailed = false;
+        DWORD lastReadErr = 0;
+        while (pos + 1 < sizeof(resp)) {
+            char ch = 0;
+            DWORD bytesRead = 0;
+            BOOL ok = ReadFile(conn.hCtrlPipe, &ch, 1, &bytesRead, nullptr);
+            if (!ok || bytesRead == 0) {
+                readFailed = true;
+                lastReadErr = GetLastError();
+                break;
+            }
+            resp[pos++] = ch;
+            if (ch == '\n') {
+                break;
+            }
+        }
+        if (readFailed) {
+            CloseHandle(conn.hCtrlPipe);
+            conn.hCtrlPipe = INVALID_HANDLE_VALUE;
+            if (lastReadErr == ERROR_BROKEN_PIPE || lastReadErr == ERROR_NO_DATA ||
+                lastReadErr == ERROR_PIPE_NOT_CONNECTED) {
+                continue;
+            }
+            return false;
+        }
+        resp[pos] = '\0';
+        return std::strstr(resp, "\"ok\":true") != nullptr;
+    }
+
+    return false;
 }
 
 }  // namespace
@@ -351,28 +431,90 @@ int nemu_capture_display(int handle, unsigned int displayid, int buffer_size, in
     return 6;
 }
 
-// Input stubs exported so MAA MumuExtras::load_mumu_library() resolves all symbols.
-// Wired to crosvm Named Pipe in Milestone M5.2.
+// Input APIs routed directly to crosvm's Named Pipe control server (\\.\pipe\lae-ctrl-<id>).
 int nemu_input_text(int /*handle*/, int /*size*/, const char* /*buf*/) { return 1; }
 
-int nemu_input_event_touch_down(int /*handle*/, int /*displayid*/, int /*x_point*/,
-                                int /*y_point*/) {
-    return 1;
+int nemu_input_event_touch_down(int handle, int displayid, int x_point, int y_point) {
+    if (displayid != 0) {
+        return 1;
+    }
+    auto conn = getConnection(handle);
+    if (!conn || !isProducerAlive(*conn)) {
+        return 1;
+    }
+    char cmd[128] = {};
+    std::snprintf(cmd, sizeof(cmd), "{\"cmd\":\"touch_down\",\"slot\":8,\"x\":%d,\"y\":%d}\n",
+                  x_point, y_point);
+    return sendControlCommand(*conn, cmd) ? 0 : 1;
 }
 
-int nemu_input_event_touch_up(int /*handle*/, int /*displayid*/) { return 1; }
-
-int nemu_input_event_key_down(int /*handle*/, int /*displayid*/, int /*key_code*/) { return 1; }
-
-int nemu_input_event_key_up(int /*handle*/, int /*displayid*/, int /*key_code*/) { return 1; }
-
-int nemu_input_event_finger_touch_down(int /*handle*/, int /*displayid*/, int /*finger_id*/,
-                                       int /*x_point*/, int /*y_point*/) {
-    return 1;
+int nemu_input_event_touch_up(int handle, int displayid) {
+    if (displayid != 0) {
+        return 1;
+    }
+    auto conn = getConnection(handle);
+    if (!conn || !isProducerAlive(*conn)) {
+        return 1;
+    }
+    return sendControlCommand(*conn, "{\"cmd\":\"touch_up\",\"slot\":8}\n") ? 0 : 1;
 }
 
-int nemu_input_event_finger_touch_up(int /*handle*/, int /*displayid*/, int /*slot_id*/) {
-    return 1;
+int nemu_input_event_key_down(int handle, int displayid, int key_code) {
+    if (displayid != 0) {
+        return 1;
+    }
+    auto conn = getConnection(handle);
+    if (!conn || !isProducerAlive(*conn)) {
+        return 1;
+    }
+    char cmd[128] = {};
+    std::snprintf(cmd, sizeof(cmd), "{\"cmd\":\"key\",\"code\":%d,\"down\":true}\n", key_code);
+    return sendControlCommand(*conn, cmd) ? 0 : 1;
+}
+
+int nemu_input_event_key_up(int handle, int displayid, int key_code) {
+    if (displayid != 0) {
+        return 1;
+    }
+    auto conn = getConnection(handle);
+    if (!conn || !isProducerAlive(*conn)) {
+        return 1;
+    }
+    char cmd[128] = {};
+    std::snprintf(cmd, sizeof(cmd), "{\"cmd\":\"key\",\"code\":%d,\"down\":false}\n", key_code);
+    return sendControlCommand(*conn, cmd) ? 0 : 1;
+}
+
+int nemu_input_event_finger_touch_down(int handle, int displayid, int finger_id, int x_point,
+                                       int y_point) {
+    if (displayid != 0) {
+        return 1;
+    }
+    auto conn = getConnection(handle);
+    if (!conn || !isProducerAlive(*conn)) {
+        return 1;
+    }
+    const int fid = std::clamp(finger_id, 1, 10);
+    const int slot = 7 + fid;
+    char cmd[128] = {};
+    std::snprintf(cmd, sizeof(cmd), "{\"cmd\":\"touch_down\",\"slot\":%d,\"x\":%d,\"y\":%d}\n",
+                  slot, x_point, y_point);
+    return sendControlCommand(*conn, cmd) ? 0 : 1;
+}
+
+int nemu_input_event_finger_touch_up(int handle, int displayid, int slot_id) {
+    if (displayid != 0) {
+        return 1;
+    }
+    auto conn = getConnection(handle);
+    if (!conn || !isProducerAlive(*conn)) {
+        return 1;
+    }
+    const int fid = std::clamp(slot_id, 1, 10);
+    const int slot = 7 + fid;
+    char cmd[128] = {};
+    std::snprintf(cmd, sizeof(cmd), "{\"cmd\":\"touch_up\",\"slot\":%d}\n", slot);
+    return sendControlCommand(*conn, cmd) ? 0 : 1;
 }
 
 }  // extern "C"

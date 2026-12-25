@@ -72,7 +72,7 @@ function Invoke-LongAndroidVm {
     if (-not $env:CROSVM_WINDOW_CLOSE_CMD) {
         $adbExe = Find-AdbExecutable -RepoRoot $repoRoot
         if ($adbExe) {
-            $env:CROSVM_WINDOW_CLOSE_CMD = ('"{0}" -s 127.0.0.1:{1} shell setprop sys.powerctl shutdown' -f $adbExe, $AdbPort)
+            $env:CROSVM_WINDOW_CLOSE_CMD = ('"{0}" connect 127.0.0.1:{1} >nul 2>&1 & "{0}" -s 127.0.0.1:{1} shell setprop sys.powerctl shutdown' -f $adbExe, $AdbPort)
         }
     }
     if (-not $env:CROSVM_WINDOW_CLOSE_TIMEOUT_SECS) {

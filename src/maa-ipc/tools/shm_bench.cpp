@@ -337,8 +337,91 @@ int runSelfTest(const IpcApi& api) {
         }
     }
 
+    // Test Named Pipe touch/key injection forwarding through external_renderer_ipc.dll.
+    if (rc == 0) {
+        wchar_t pipeName[128] = {};
+        lae_shm_format_ctrl_pipe_name(pipeName, 128, kTestIdx);
+        HANDLE hPipe = CreateNamedPipeW(pipeName, PIPE_ACCESS_DUPLEX,
+                                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096,
+                                        4096, 0, nullptr);
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            std::fprintf(stderr, "[FAIL] CreateNamedPipeW failed (%lu)\n", GetLastError());
+            rc = 1;
+        } else {
+            std::vector<std::string> received;
+            std::thread pipeServer([&]() {
+                BOOL ok = ConnectNamedPipe(hPipe, nullptr) ||
+                          GetLastError() == ERROR_PIPE_CONNECTED;
+                if (!ok) {
+                    CloseHandle(hPipe);
+                    return;
+                }
+                std::string pending;
+                char chunk[1024];
+                while (true) {
+                    DWORD n = 0;
+                    if (!ReadFile(hPipe, chunk, sizeof(chunk), &n, nullptr) || n == 0) {
+                        break;
+                    }
+                    pending.append(chunk, n);
+                    size_t nl = std::string::npos;
+                    while ((nl = pending.find('\n')) != std::string::npos) {
+                        std::string line = pending.substr(0, nl);
+                        pending.erase(0, nl + 1);
+                        if (!line.empty()) {
+                            received.push_back(line);
+                            const char* reply = "{\"ok\":true}\n";
+                            DWORD written = 0;
+                            WriteFile(hPipe, reply, static_cast<DWORD>(std::strlen(reply)),
+                                      &written, nullptr);
+                            FlushFileBuffers(hPipe);
+                        }
+                    }
+                }
+                DisconnectNamedPipe(hPipe);
+                CloseHandle(hPipe);
+            });
+
+            int r1 = api.touch_down(handle, 0, 111, 222);
+            int r2 = api.touch_up(handle, 0);
+            int r3 = api.finger_down(handle, 0, 3, 333, 444);
+            int r4 = api.finger_up(handle, 0, 3);
+            int r5 = api.key_down(handle, 0, 57);
+            int r6 = api.key_up(handle, 0, 57);
+
+            // Disconnect closes client pipe handle, allowing mock pipeServer to exit cleanly.
+            api.disconnect(handle);
+            handle = 0;
+            pipeServer.join();
+
+            const std::vector<std::string> expected = {
+                R"({"cmd":"touch_down","slot":8,"x":111,"y":222})",
+                R"({"cmd":"touch_up","slot":8})",
+                R"({"cmd":"touch_down","slot":10,"x":333,"y":444})",
+                R"({"cmd":"touch_up","slot":10})",
+                R"({"cmd":"key","code":57,"down":true})",
+                R"({"cmd":"key","code":57,"down":false})",
+            };
+
+            if (r1 != 0 || r2 != 0 || r3 != 0 || r4 != 0 || r5 != 0 || r6 != 0 ||
+                received != expected) {
+                std::fprintf(stderr,
+                             "[FAIL] pipe input test ret=[%d,%d,%d,%d,%d,%d] count=%zu\n", r1, r2,
+                             r3, r4, r5, r6, received.size());
+                for (size_t i = 0; i < received.size(); ++i) {
+                    std::fprintf(stderr, "  got[%zu]=%s\n", i, received[i].c_str());
+                }
+                rc = 1;
+            } else {
+                std::printf("[PASS] 6x Named Pipe touch/key IPC commands verified\n");
+            }
+        }
+    }
+
     if (handle > 0) {
         api.disconnect(handle);
+        std::printf("[PASS] nemu_disconnect\n");
+    } else if (rc == 0) {
         std::printf("[PASS] nemu_disconnect\n");
     }
 

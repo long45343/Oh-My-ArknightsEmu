@@ -41,6 +41,7 @@ rutabaga_gfx = { workspace = true }
 cros_tracing = { workspace = true }
 metrics = { workspace = true }
 num-traits = "0.2"
+serde_json = { workspace = true }
 winapi = "0.3"
 win_util = { path = "../win_util" }
 smallvec = "1"

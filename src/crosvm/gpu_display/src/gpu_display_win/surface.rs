@@ -35,6 +35,7 @@ use winapi::shared::minwindef::LRESULT;
 use winapi::shared::minwindef::TRUE;
 use winapi::shared::minwindef::WPARAM;
 use winapi::shared::windef::RECT;
+use winapi::um::winuser::SetFocus;
 use winapi::um::winuser::VK_F4;
 use winapi::um::winuser::VK_MENU;
 use winapi::um::winuser::WMSZ_BOTTOM;
@@ -59,6 +60,7 @@ use super::window::GuiWindow;
 use super::window_manager::NoopWindowManager as WindowManager;
 use super::window_message_processor::GeneralMessage;
 use super::window_message_processor::SurfaceResources;
+use super::window_message_processor::MouseMessage;
 use super::window_message_processor::WindowMessage;
 use super::window_message_processor::WindowPosMessage;
 use super::window_message_processor::HANDLE_WINDOW_MESSAGE_TIMEOUT;
@@ -247,6 +249,11 @@ impl Surface {
         self.surface_id
     }
 
+    pub fn virtual_display_size(&self) -> (u32, u32) {
+        let size = self.virtual_display_manager.get_virtual_display_size();
+        (size.width.max(0) as u32, size.height.max(0) as u32)
+    }
+
     fn handle_key_event(
         &mut self,
         window: &GuiWindow,
@@ -341,6 +348,17 @@ impl Surface {
         window: &GuiWindow,
         message: WindowMessage,
     ) -> Option<LRESULT> {
+        if window.is_child()
+            && matches!(
+                message,
+                WindowMessage::Mouse(MouseMessage::LeftMouseButton { is_down: true, .. })
+            )
+        {
+            // SAFETY: `window` is alive for the duration of this message handler.
+            unsafe {
+                SetFocus(window.handle());
+            }
+        }
         if let ControlFlow::Break(ret) = self.mouse_input.handle_window_message(window, &message) {
             return ret;
         }

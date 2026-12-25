@@ -58,10 +58,14 @@ cmake --build "$BUILD_DIR" --config Release
 
 OUT_DLL="$BUILD_POSIX/external_renderer_ipc.dll"
 OUT_BENCH="$BUILD_POSIX/lae_shm_bench.exe"
+OUT_EMBED="$BUILD_POSIX/lae_embed_test.exe"
+OUT_MUMU_MGR="$BUILD_POSIX/MuMuManager.exe"
 REL_DIR="$LONGANDROIDEMU_ROOT/build/crosvm-target/release"
-SDK_DIR="$REL_DIR/shell/sdk"
+SHELL_DIR="$REL_DIR/shell"
+SDK_DIR="$SHELL_DIR/sdk"
 
 mkdir -p "$SDK_DIR"
 cp -f "$OUT_DLL" "$SDK_DIR/external_renderer_ipc.dll"
 cp -f "$OUT_DLL" "$REL_DIR/external_renderer_ipc.dll"
-ls -lh "$OUT_DLL" "$OUT_BENCH" "$SDK_DIR/external_renderer_ipc.dll"
+cp -f "$OUT_MUMU_MGR" "$SHELL_DIR/MuMuManager.exe"
+ls -lh "$OUT_DLL" "$OUT_BENCH" "$OUT_EMBED" "$SHELL_DIR/MuMuManager.exe" "$SDK_DIR/external_renderer_ipc.dll"

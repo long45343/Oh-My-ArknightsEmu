@@ -9,6 +9,7 @@ use std::marker::PhantomPinned;
 use std::os::raw::c_void;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::ptr::null_mut;
 
 use anyhow::bail;
 use anyhow::Context;
@@ -26,13 +27,27 @@ use winapi::shared::minwindef::LRESULT;
 use winapi::shared::windef::HWND;
 use winapi::um::winuser::DefWindowProcW;
 use winapi::um::winuser::GetForegroundWindow;
+use winapi::um::winuser::IsChild;
+use winapi::um::winuser::IsWindowVisible;
 use winapi::um::winuser::PostQuitMessage;
 use winapi::um::winuser::RemovePropW;
+use winapi::um::winuser::SetWindowPos;
+use winapi::um::winuser::ShowWindow;
 use winapi::um::winuser::HRAWINPUT;
+use winapi::um::winuser::SWP_HIDEWINDOW;
+use winapi::um::winuser::SWP_NOACTIVATE;
+use winapi::um::winuser::SWP_NOZORDER;
+use winapi::um::winuser::SWP_SHOWWINDOW;
+use winapi::um::winuser::SW_HIDE;
+use winapi::um::winuser::SW_SHOWNA;
 use winapi::um::winuser::WM_CLOSE;
 use winapi::um::winuser::WM_INPUT;
 use winapi::um::winuser::WM_NCDESTROY;
 
+use super::control_pipe::clamp_external_touch_slot;
+use super::control_pipe::ControlCommand;
+use super::control_pipe::ControlPipeServer;
+use super::control_pipe::ControlRequest;
 use super::keyboard_input_manager::KeyboardInputManager;
 use super::window::BasicWindow;
 use super::window::GuiWindow;
@@ -181,6 +196,8 @@ pub(crate) struct WindowMessageDispatcher {
     display_event_dispatcher: DisplayEventDispatcher,
     gpu_main_display_tube: Option<Rc<Tube>>,
     close_requested_event: Event,
+    control_pipe: Option<ControlPipeServer>,
+    external_touch_slots: u32,
     // The dispatcher is pinned so that its address in the memory won't change, and it is always
     // safe to use the pointer to it stored in the window.
     _pinned_marker: PhantomPinned,
@@ -216,6 +233,8 @@ impl WindowMessageDispatcher {
             display_event_dispatcher,
             gpu_main_display_tube,
             close_requested_event,
+            control_pipe: None,
+            external_touch_slots: 0,
             _pinned_marker: PhantomPinned,
         });
         dispatcher
@@ -226,6 +245,13 @@ impl WindowMessageDispatcher {
             .as_mut()
             .create_window_resources(gui_windows)
             .context(CONTEXT_MESSAGE)?;
+        // SAFETY: we only store `control_pipe` without moving the pinned dispatcher.
+        unsafe {
+            let this = dispatcher.as_mut().get_unchecked_mut();
+            if let Some(router_hwnd) = this.message_router_window.as_ref().map(|r| r.handle()) {
+                this.control_pipe = ControlPipeServer::start(router_hwnd);
+            }
+        }
         Ok(dispatcher)
     }
 
@@ -273,11 +299,22 @@ impl WindowMessageDispatcher {
                     // this application. We would reroute WM_INPUT to the current foreground window.
                     // SAFETY: trivially safe
                     let foreground_hwnd = unsafe { GetForegroundWindow() };
-                    if let Some(processor) = self.in_use_gui_windows.get_mut(&foreground_hwnd) {
-                        processor.process_general_message(
-                            GeneralMessage::RawInputEvent(packet.l_param as HRAWINPUT),
-                            &self.keyboard_input_manager,
-                        );
+                    let target_hwnd = if self.in_use_gui_windows.contains_key(&foreground_hwnd) {
+                        Some(foreground_hwnd)
+                    } else {
+                        // When embedded as WS_CHILD, the top-level host window is foreground.
+                        self.in_use_gui_windows.keys().copied().find(|&gui_hwnd| {
+                            // SAFETY: both HWNDs are queried read-only via IsChild.
+                            unsafe { IsChild(foreground_hwnd, gui_hwnd) != 0 }
+                        })
+                    };
+                    if let Some(gui_hwnd) = target_hwnd {
+                        if let Some(processor) = self.in_use_gui_windows.get_mut(&gui_hwnd) {
+                            processor.process_general_message(
+                                GeneralMessage::RawInputEvent(packet.l_param as HRAWINPUT),
+                                &self.keyboard_input_manager,
+                            );
+                        }
                     }
                     // Always do default processing "so the system can perform cleanup".
                     // https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-input#parameters
@@ -366,6 +403,11 @@ impl WindowMessageDispatcher {
                 // destruct the message.
                 let message = unsafe { Box::from_raw(l_param as *mut DisplaySendToWndProc) };
                 self.handle_display_message(*message);
+            }
+            WM_USER_HANDLE_CONTROL_COMMAND_INTERNAL => {
+                // SAFETY: ownership transferred from ControlPipeServer::dispatch_line.
+                let req = unsafe { Box::from_raw(l_param as *mut ControlRequest) };
+                self.handle_control_request(*req);
             }
             WM_USER_SHUTDOWN_WNDPROC_THREAD_INTERNAL => {
                 let _trace_event =
@@ -579,12 +621,32 @@ impl WindowMessageDispatcher {
                             "WM_CLOSE: requesting graceful guest shutdown via {:?}",
                             close_cmd
                         );
-                        if let Err(e) = std::process::Command::new("cmd")
-                            .args(["/C", &close_cmd])
-                            .spawn()
-                        {
-                            error!("WM_CLOSE: failed to run shutdown command: {}", e);
-                        }
+                        let cmd_line = close_cmd.clone();
+                        std::thread::spawn(move || {
+                            use std::os::windows::process::CommandExt;
+                            const CREATE_NO_WINDOW: u32 = 0x08000000;
+                            match std::process::Command::new("cmd")
+                                .raw_arg(format!("/C \"{}\"", cmd_line))
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .output()
+                            {
+                                Ok(out) => {
+                                    if !out.status.success() {
+                                        error!(
+                                            "WM_CLOSE: shutdown command exited {:?}: stdout={:?} stderr={:?}",
+                                            out.status.code(),
+                                            String::from_utf8_lossy(&out.stdout).trim(),
+                                            String::from_utf8_lossy(&out.stderr).trim()
+                                        );
+                                    } else {
+                                        info!("WM_CLOSE: shutdown command completed successfully");
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("WM_CLOSE: failed to run shutdown command: {}", e);
+                                }
+                            }
+                        });
                         if let Ok(evt) = self.close_requested_event.try_clone() {
                             let secs: u64 = std::env::var("CROSVM_WINDOW_CLOSE_TIMEOUT_SECS")
                                 .ok()
@@ -625,6 +687,17 @@ impl WindowMessageDispatcher {
                 // SAFETY:
                 // Safe because `hwnd` is valid, and `property` lives longer than the function call.
                 unsafe { RemovePropW(hwnd, property.as_ptr()) };
+                // Safety net: if an embedded child window was torn down externally (e.g. parent
+                // host closed/crashed while surface was still active), ask crosvm to shut down.
+                if self.gui_window_handles.contains(&hwnd)
+                    && self.in_use_gui_windows.contains_key(&hwnd)
+                {
+                    info!(
+                        "WM_NCDESTROY: active GUI window {:p} destroyed externally; signaling shutdown",
+                        hwnd
+                    );
+                    self.request_shutdown_gpu_display();
+                }
                 return Some(0);
             }
             _ => (),
@@ -641,9 +714,174 @@ impl WindowMessageDispatcher {
         }
     }
 
+    fn handle_control_request(&mut self, req: ControlRequest) {
+        let primary_hwnd = match self.gui_window_handles.first().copied() {
+            Some(h) => h,
+            None => {
+                let _ = req
+                    .reply_tx
+                    .send(r#"{"ok":false,"error":"no_window"}"#.to_string());
+                return;
+            }
+        };
+
+        let instance_id = self
+            .control_pipe
+            .as_ref()
+            .map(|p| p.instance_id())
+            .unwrap_or(0);
+
+        let reply = match req.cmd {
+            ControlCommand::Ping | ControlCommand::Status => {
+                let (surface_ready, guest_w, guest_h, window_opt) =
+                    if let Some(proc) = self.in_use_gui_windows.get(&primary_hwnd) {
+                        let (gw, gh) = proc.virtual_display_size();
+                        (true, gw, gh, Some(proc.window()))
+                    } else if let Some(res) = self.vacant_gui_windows.get(&primary_hwnd) {
+                        (false, 0, 0, Some(res.window()))
+                    } else {
+                        (false, 0, 0, None)
+                    };
+                let (client_w, client_h, minimized, parent_hwnd) = match window_opt {
+                    Some(w) => {
+                        let cr = w
+                            .get_client_rect()
+                            .map(|r| (r.size.width, r.size.height))
+                            .unwrap_or((0, 0));
+                        (cr.0, cr.1, w.is_minimized(), w.parent_hwnd() as usize)
+                    }
+                    None => (0, 0, false, 0),
+                };
+                // SAFETY: `IsWindowVisible` safely inspects the HWND.
+                let visible = unsafe { IsWindowVisible(primary_hwnd) != 0 };
+                serde_json::json!({
+                    "ok": true,
+                    "instance_id": instance_id,
+                    "pid": std::process::id(),
+                    "hwnd": primary_hwnd as usize,
+                    "parent_hwnd": parent_hwnd,
+                    "guest_w": guest_w,
+                    "guest_h": guest_h,
+                    "client_w": client_w,
+                    "client_h": client_h,
+                    "visible": visible,
+                    "minimized": minimized,
+                    "surface_ready": surface_ready,
+                })
+                .to_string()
+            }
+            ControlCommand::TouchDown { slot, x, y } => {
+                if let Some(proc) = self.in_use_gui_windows.get(&primary_hwnd) {
+                    let (gw, gh) = proc.virtual_display_size();
+                    if gw == 0 || gh == 0 {
+                        r#"{"ok":false,"error":"display_not_ready"}"#.to_string()
+                    } else {
+                        let s = clamp_external_touch_slot(slot);
+                        let cx = x.clamp(0, (gw as i32 - 1).max(0));
+                        let cy = y.clamp(0, (gh as i32 - 1).max(0));
+                        self.external_touch_slots |= 1u32 << s;
+                        self.display_event_dispatcher.dispatch(
+                            proc.window(),
+                            &[
+                                virtio_input_event::multitouch_slot(s),
+                                virtio_input_event::multitouch_tracking_id(s),
+                                virtio_input_event::multitouch_absolute_x(cx),
+                                virtio_input_event::multitouch_absolute_y(cy),
+                                virtio_input_event::touch(true),
+                            ],
+                            EventDeviceKind::Touchscreen,
+                        );
+                        r#"{"ok":true}"#.to_string()
+                    }
+                } else {
+                    r#"{"ok":false,"error":"surface_not_ready"}"#.to_string()
+                }
+            }
+            ControlCommand::TouchUp { slot } => {
+                if let Some(proc) = self.in_use_gui_windows.get(&primary_hwnd) {
+                    let s = clamp_external_touch_slot(slot);
+                    self.external_touch_slots &= !(1u32 << s);
+                    if self.external_touch_slots == 0 {
+                        self.display_event_dispatcher.dispatch(
+                            proc.window(),
+                            &[
+                                virtio_input_event::multitouch_slot(s),
+                                virtio_input_event::multitouch_tracking_id(-1),
+                                virtio_input_event::touch(false),
+                            ],
+                            EventDeviceKind::Touchscreen,
+                        );
+                    } else {
+                        self.display_event_dispatcher.dispatch(
+                            proc.window(),
+                            &[
+                                virtio_input_event::multitouch_slot(s),
+                                virtio_input_event::multitouch_tracking_id(-1),
+                            ],
+                            EventDeviceKind::Touchscreen,
+                        );
+                    }
+                    r#"{"ok":true}"#.to_string()
+                } else {
+                    r#"{"ok":false,"error":"surface_not_ready"}"#.to_string()
+                }
+            }
+            ControlCommand::Key { code, down } => {
+                if let Some(proc) = self.in_use_gui_windows.get(&primary_hwnd) {
+                    self.display_event_dispatcher.dispatch(
+                        proc.window(),
+                        &[virtio_input_event::key(code, down, false)],
+                        EventDeviceKind::Keyboard,
+                    );
+                    r#"{"ok":true}"#.to_string()
+                } else {
+                    r#"{"ok":false,"error":"surface_not_ready"}"#.to_string()
+                }
+            }
+            ControlCommand::SetRect { x, y, w, h, show } => {
+                let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                if show == Some(true) {
+                    flags |= SWP_SHOWWINDOW;
+                } else if show == Some(false) {
+                    flags |= SWP_HIDEWINDOW;
+                }
+                // SAFETY: `primary_hwnd` is managed by this dispatcher on the WndProc thread.
+                let ok = unsafe {
+                    SetWindowPos(primary_hwnd, null_mut(), x, y, w.max(1), h.max(1), flags) != 0
+                };
+                if ok {
+                    r#"{"ok":true}"#.to_string()
+                } else {
+                    r#"{"ok":false,"error":"set_window_pos_failed"}"#.to_string()
+                }
+            }
+            ControlCommand::SetVisible { visible } => {
+                // SAFETY: `primary_hwnd` is managed by this dispatcher on the WndProc thread.
+                unsafe {
+                    ShowWindow(primary_hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+                }
+                r#"{"ok":true}"#.to_string()
+            }
+            ControlCommand::Shutdown => {
+                // SAFETY: `primary_hwnd` is managed by this dispatcher.
+                unsafe {
+                    winapi::um::winuser::PostMessageW(primary_hwnd, WM_CLOSE, 0, 0);
+                }
+                r#"{"ok":true}"#.to_string()
+            }
+        };
+
+        let _ = req.reply_tx.send(reply);
+    }
+
     /// Destroys all GUI windows and the message router window, and requests exiting message loop.
     fn shutdown(&mut self) {
         info!("Shutting down all windows and message loop");
+
+        // Stop accepting control pipe commands before tearing down any windows.
+        if let Some(mut pipe) = self.control_pipe.take() {
+            pipe.stop();
+        }
 
         // Destroy all GUI windows.
         // Note that Windows calls WndProc as a subroutine when we call `DestroyWindow()`, we have

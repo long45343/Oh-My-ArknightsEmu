@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod control_pipe;
 mod keyboard_input_manager;
 mod math_util;
 mod mouse_input_manager;

@@ -1815,6 +1815,7 @@ dependencies = [
  "remain",
  "rutabaga_gfx",
  "serde",
+ "serde_json",
  "smallvec",
  "sync",
  "thiserror 1.0.38",

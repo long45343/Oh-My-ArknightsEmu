@@ -569,8 +569,35 @@ impl WindowProcedureThread {
         // window may use the background brush to clear the gfxstream window client area when
         // drawing occurs. This caused the screen flickering issue during resizing.
         // See b/197786842 for details.
+        let parent_hwnd = parse_parent_hwnd_from_env();
         let mut gui_windows = Vec::with_capacity(max_num_windows as usize);
         for scanout_id in 0..max_num_windows {
+            let (dw_style, hwnd_parent, initial_pos, initial_size) =
+                if scanout_id == 0 && !parent_hwnd.is_null() {
+                    let (x, y, w, h) = parse_child_rect_from_env(parent_hwnd);
+                    info!(
+                        "Creating embedded WS_CHILD window under parent {:p} at ({}, {}) {}x{}",
+                        parent_hwnd, x, y, w, h
+                    );
+                    (
+                        WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VISIBLE,
+                        parent_hwnd,
+                        (x, y),
+                        size2(w, h),
+                    )
+                } else {
+                    (
+                        WS_POPUP
+                            | WS_CLIPCHILDREN
+                            | WS_CAPTION
+                            | WS_SYSMENU
+                            | WS_THICKFRAME
+                            | WS_MINIMIZEBOX,
+                        null_mut(),
+                        (0, 0),
+                        size2(1, 1),
+                    )
+                };
             gui_windows.push(GuiWindow::new(
                 scanout_id,
                 /* class_name */
@@ -583,15 +610,11 @@ impl WindowProcedureThread {
                     })?
                     .as_str(),
                 /* title */ Self::get_window_title().as_str(),
-                /* dw_style */
-                WS_POPUP
-                    | WS_CLIPCHILDREN
-                    | WS_CAPTION
-                    | WS_SYSMENU
-                    | WS_THICKFRAME
-                    | WS_MINIMIZEBOX,
+                dw_style,
+                hwnd_parent,
+                initial_pos,
                 // The window size and style can be adjusted later when `Surface` is created.
-                &size2(1, 1),
+                &initial_size,
             )?);
         }
         Ok((message_router_window, gui_windows))
@@ -646,6 +669,103 @@ impl WindowProcedureThread {
 
     fn get_window_title() -> String {
         "crosvm".to_string()
+    }
+}
+
+fn parse_hwnd_str(s: &str) -> Option<usize> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let val = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        usize::from_str_radix(hex, 16).ok()?
+    } else {
+        t.parse::<usize>().ok()?
+    };
+    if val == 0 {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn parse_rect_str(s: &str) -> Option<(i32, i32, i32, i32)> {
+    let parts: Vec<&str> = s.split(',').map(|p| p.trim()).collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let x = parts[0].parse::<i32>().ok()?;
+    let y = parts[1].parse::<i32>().ok()?;
+    let w = parts[2].parse::<i32>().ok()?;
+    let h = parts[3].parse::<i32>().ok()?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((x, y, w, h))
+}
+
+fn parse_parent_hwnd_from_env() -> HWND {
+    let raw = match std::env::var("LAE_PARENT_HWND") {
+        Ok(v) => v,
+        Err(_) => return null_mut(),
+    };
+    let val = match parse_hwnd_str(&raw) {
+        Some(v) => v,
+        None => {
+            warn!("Ignoring invalid LAE_PARENT_HWND={:?}", raw);
+            return null_mut();
+        }
+    };
+    let hwnd = val as HWND;
+    // SAFETY: `IsWindow` safely validates whether an arbitrary HWND is currently valid.
+    if unsafe { IsWindow(hwnd) } == 0 {
+        warn!("Ignoring non-existent LAE_PARENT_HWND={:p}", hwnd);
+        return null_mut();
+    }
+    hwnd
+}
+
+fn parse_child_rect_from_env(parent: HWND) -> (i32, i32, i32, i32) {
+    if let Ok(raw) = std::env::var("LAE_CHILD_RECT") {
+        if let Some(rect) = parse_rect_str(&raw) {
+            return rect;
+        }
+        warn!("Ignoring invalid LAE_CHILD_RECT={:?}", raw);
+    }
+    let mut r = winapi::shared::windef::RECT {
+        left: 0,
+        top: 0,
+        right: 1280,
+        bottom: 720,
+    };
+    // SAFETY: `parent` was validated with `IsWindow`.
+    unsafe {
+        GetClientRect(parent, &mut r);
+    }
+    (0, 0, (r.right - r.left).max(1), (r.bottom - r.top).max(1))
+}
+
+#[cfg(test)]
+mod embed_tests {
+    use super::*;
+
+    #[test]
+    fn parse_hwnd_accepts_decimal_and_hex() {
+        assert_eq!(parse_hwnd_str("123456"), Some(123456));
+        assert_eq!(parse_hwnd_str("0x1a2b"), Some(0x1a2b));
+        assert_eq!(parse_hwnd_str(" 0XFF00 "), Some(0xff00));
+        assert_eq!(parse_hwnd_str("0"), None);
+        assert_eq!(parse_hwnd_str(""), None);
+        assert_eq!(parse_hwnd_str("not-a-handle"), None);
+    }
+
+    #[test]
+    fn parse_rect_validates_four_parts_and_positive_size() {
+        assert_eq!(parse_rect_str("0,36,1280,720"), Some((0, 36, 1280, 720)));
+        assert_eq!(parse_rect_str(" -4, 10 , 800, 600 "), Some((-4, 10, 800, 600)));
+        assert_eq!(parse_rect_str("0,0,0,720"), None);
+        assert_eq!(parse_rect_str("0,0,1280,-1"), None);
+        assert_eq!(parse_rect_str("0,0,1280"), None);
     }
 }
 

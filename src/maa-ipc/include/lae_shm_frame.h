@@ -81,6 +81,10 @@ static inline int lae_shm_format_req_event_name(wchar_t* buf, size_t count, int 
 static inline int lae_shm_format_ack_event_name(wchar_t* buf, size_t count, int instance_id) {
     return swprintf_s(buf, count, L"Local\\lae-fb-ack-%d", instance_id);
 }
+
+static inline int lae_shm_format_ctrl_pipe_name(wchar_t* buf, size_t count, int instance_id) {
+    return swprintf_s(buf, count, L"\\\\.\\pipe\\lae-ctrl-%d", instance_id);
+}
 #endif
 
 #ifdef __cplusplus
