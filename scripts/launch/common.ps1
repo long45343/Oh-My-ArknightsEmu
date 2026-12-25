@@ -49,6 +49,7 @@ function Invoke-LongAndroidVm {
         [string]$SerialNo = "lae-android",
         [string]$DefaultLogName = "android",
         [int]$AdbPort = 6520,
+        [int]$InstanceId = 0,
         [switch]$DryRun
     )
 
@@ -58,6 +59,7 @@ function Invoke-LongAndroidVm {
     $logDir = if ($env:LOGDIR) { $env:LOGDIR } else { Join-Path $repoRoot ("logs\{0}" -f $DefaultLogName) }
 
     $env:ANGLE_DEFAULT_PLATFORM = if ($env:ANGLE_DEFAULT_PLATFORM) { $env:ANGLE_DEFAULT_PLATFORM } else { "vulkan" }
+    $env:LAE_INSTANCE_ID = if ($env:LAE_INSTANCE_ID) { $env:LAE_INSTANCE_ID } else { "$InstanceId" }
     if (-not $env:GFXSTREAM_SHADER_CACHE_PATH) {
         $env:GFXSTREAM_SHADER_CACHE_PATH = Join-Path $repoRoot "cache\shader_cache.bin"
     }

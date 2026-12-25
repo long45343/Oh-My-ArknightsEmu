@@ -56,6 +56,17 @@ PostWorkerGl::PostWorkerGl(bool mainThreadPostingOnly, FrameBuffer* fb, Composit
     if (!m_displayGl) {
         GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "PostWorker missing DisplayGl.";
     }
+#ifdef _WIN32
+    mShmExporter = std::make_unique<ShmFrameExporter>(fb);
+#endif
+}
+
+void PostWorkerGl::stopExternalExport() {
+#ifdef _WIN32
+    if (mShmExporter) {
+        mShmExporter->stopWaiter();
+    }
+#endif
 }
 
 void PostWorkerGl::screenshot(ColorBuffer* cb, int screenwidth, int screenheight, GLenum format,
@@ -73,6 +84,11 @@ std::shared_future<void> PostWorkerGl::postImpl(ColorBuffer* cb) {
         // requires frequent rebinds.
         setupContext();
     }
+#ifdef _WIN32
+    if (mContextBound && mShmExporter) {
+        mShmExporter->onPost(cb);
+    }
+#endif
     std::shared_future<void> completedFuture = std::async(std::launch::deferred, [] {}).share();
     completedFuture.wait();
 
@@ -319,6 +335,11 @@ void PostWorkerGl::exitImpl() {
     if (!mContextBound) {
         return;
     }
+#ifdef _WIN32
+    if (mShmExporter) {
+        mShmExporter->cleanupGl();
+    }
+#endif
     s_egl.eglMakeCurrent(s_egl.eglGetDisplay(EGL_DEFAULT_DISPLAY), nullptr, nullptr, nullptr);
     mContextBound = false;
 }

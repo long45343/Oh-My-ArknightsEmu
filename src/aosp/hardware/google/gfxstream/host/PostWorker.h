@@ -70,6 +70,9 @@ class PostWorker {
     // Exit post worker, unbind gl context if necessary.
     void exit();
 
+    // Stop any external frame exporter background threads before acquiring FrameBuffer lock.
+    virtual void stopExternalExport() {}
+
    protected:
     void runTask(std::packaged_task<void()>);
     // Impl versions of the above, so we can run it from separate threads

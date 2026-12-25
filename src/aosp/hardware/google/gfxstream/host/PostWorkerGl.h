@@ -16,10 +16,12 @@
 #pragma once
 
 #include <future>
+#include <memory>
 #include <optional>
 
 #include "DisplaySurfaceUser.h"
 #include "PostWorker.h"
+#include "ShmFrameExporter.h"
 #include "gl/DisplayGl.h"
 #include "gl/EmulationGl.h"
 
@@ -39,6 +41,7 @@ class PostWorkerGl : public PostWorker, public DisplaySurfaceUser {
 
     void screenshot(ColorBuffer* cb, int screenwidth, int screenheight, GLenum format, GLenum type,
                     int skinRotation, void* pixels, Rect rect) override;
+    void stopExternalExport() override;
 
    protected:
     std::shared_future<void> postImpl(ColorBuffer* cb) override;
@@ -66,6 +69,9 @@ class PostWorkerGl : public PostWorker, public DisplaySurfaceUser {
     bool mContextBound = false;
     std::unique_ptr<gfxstream::DisplaySurface> mFakeWindowSurface = nullptr;
     gl::EmulationGl* mEmulationGl;
+#ifdef _WIN32
+    std::unique_ptr<ShmFrameExporter> mShmExporter;
+#endif
 };
 
 }  // namespace gfxstream

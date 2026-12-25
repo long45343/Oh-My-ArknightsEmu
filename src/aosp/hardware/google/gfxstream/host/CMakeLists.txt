@@ -58,7 +58,9 @@ set(stream-server-core-sources
 if (APPLE)
     set(stream-server-core-platform-sources NativeSubWindow_cocoa.mm)
 elseif (WIN32)
-    set(stream-server-core-platform-sources NativeSubWindow_win32.cpp)
+    set(stream-server-core-platform-sources
+        NativeSubWindow_win32.cpp
+        ShmFrameExporter.cpp)
 elseif (QNX)
     set(stream-server-core-platform-sources NativeSubWindow_qnx.cpp)
 else()
@@ -113,7 +115,8 @@ target_include_directories(
         ${GFXSTREAM_REPO_ROOT}/host/vulkan
         ${GFXSTREAM_REPO_ROOT}/host/vulkan/cereal/common
         ${GFXSTREAM_REPO_ROOT}/third-party/fuchsia/magma/include
-        ${GFXSTREAM_REPO_ROOT}/third-party/glm/include)
+        ${GFXSTREAM_REPO_ROOT}/third-party/glm/include
+        ${GFXSTREAM_REPO_ROOT}/../../../../maa-ipc/include)
 
 if (APPLE)
     target_link_libraries(gfxstream_backend_static PUBLIC "-framework AppKit -framework QuartzCore -framework IOSurface")

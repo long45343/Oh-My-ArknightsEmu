@@ -566,6 +566,19 @@ void ColorBuffer::glOpPostViewportScaledWithOverlay(float rotation, float dx, fl
 
     mColorBufferGl->postViewportScaledWithOverlay(rotation, dx, dy);
 }
+
+bool ColorBuffer::glOpIsBRSwizzled() const {
+    return mColorBufferGl ? mColorBufferGl->isBRSwizzled() : false;
+}
+
+void ColorBuffer::glOpWaitSync() {
+    if (!mColorBufferGl) {
+        return;
+    }
+
+    touch();
+    mColorBufferGl->waitSync();
+}
 #endif
 
 }  // namespace gfxstream

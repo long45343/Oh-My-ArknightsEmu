@@ -605,6 +605,12 @@ FrameBuffer::FrameBuffer(int p_width, int p_height, gfxstream::host::FeatureSet 
 }
 
 FrameBuffer::~FrameBuffer() {
+    // Stop any external frame exporter waiter thread before taking m_lock to avoid deadlock
+    // with waiterLoop() calling FrameBuffer::repost().
+    if (m_postWorker) {
+        m_postWorker->stopExternalExport();
+    }
+
     AutoLock fbLock(m_lock);
 
     m_perfStats = false;

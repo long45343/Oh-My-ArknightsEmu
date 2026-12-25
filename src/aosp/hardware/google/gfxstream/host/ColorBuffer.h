@@ -109,6 +109,8 @@ class ColorBuffer : public android::snapshot::LazySnapshotObj<ColorBuffer> {
     bool glOpIsFastBlitSupported() const;
     void glOpPostLayer(const ComposeLayer& l, int frameWidth, int frameHeight);
     void glOpPostViewportScaledWithOverlay(float rotation, float dx, float dy);
+    bool glOpIsBRSwizzled() const;
+    void glOpWaitSync();
 #endif
 
    private:
