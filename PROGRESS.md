@@ -1,7 +1,7 @@
 # 项目进度与实测汇总（PROGRESS）
 
-**最后更新**：2026-12-06  
-**测试说明**：表内 Stage 0–4 实机帧率/耗时数据采自开源整理前的真实桌面游玩与无头验证；整理为通用开源路径后已通过纯净克隆构建与 Rust 单元测试验证（0 告警），新版产物的真机重启/游戏回归**暂未测试**。
+**最后更新**：2026-12-26（已发布 [v0.5.5](https://github.com/long45343/Oh-My-ArknightsEmu/releases/tag/v0.5.5)）  
+**测试说明**：表内 Stage 0–4 实机帧率/耗时数据采自开源整理前的真实桌面游玩与无头验证；Stage 5（`M5.1`–`M5.5`）已在实机 crDroid 13.1 完成启动器界面、MAA 截图/触控增强、键位编辑器、HUD 悬浮层、Media Foundation 硬件录屏与便携整合包 dry-run / 压缩包完整性校验；`fetch-berberis-deps.sh`、`scripts/image/*` 与 `launch-a17.ps1` 在开源通用化后暂未在空环境重跑。
 
 ---
 
@@ -13,7 +13,7 @@
 | **Stage 2** | Windows 上 `gfxstream` Vulkan 与显示通路打通 | **通过** | 修复缺失 `vulkan_display` 引起的 `create_surface` 三方死锁、ANGLE Vulkan 后端（`#version 310 es`）与 Vulkan 1.4 白名单 `0012`；`vkmark` `5004`，`4096/4096` 离屏回读精确一致。 |
 | **Stage 3** | Android 正常进桌面、TCP ADB 与硬件 GLES/Vulkan | **全线通过** | A13 (`16833088`)、A15 (`12505007`)、A16 (`14421689`)、A17 (`16968706`) 与 crDroid 13.1 (`v13.1-20261202` Tablet) 均完成桌面、网络 `eth0`、ADB 与 ACPI S5 优雅关机。 |
 | **Stage 4** | 纯 ARM64 3D 手游实际流畅可玩 | **A17 + crDroid 13.1 通过** | 4 物理核绑核 + DigitalisX64 下：《明日方舟》纯战斗（14-21） A17 达 **57.51 FPS（锁60 95.4%）**，crDroid 13.1 达 **55.53 FPS（锁60 92.3%）**，音频 0 断音。 |
-| **Stage 5** | 产品化层（按键映射、手柄、多开、UI 启动器、录屏）、MAA截图增强加入 | **未开始** | 当前专注底层引擎与性能优化，上层产品工具待后续规划。 |
+| **Stage 5** | 产品化层（按键映射、手柄、UI 启动器、录屏、MAA 截图/触控增强） | **已完成（M5.1–M5.5 / v0.5.5）** | 原生 Win11 Flutter 桌面启动器、MAA 1–2 ms SHM 截图 + Pipe 触控增强、可视化键位编辑器 + HUD + XInput 手柄、MF 硬件 H.264 录屏及便携整合包已发布 [v0.5.5](https://github.com/long45343/Oh-My-ArknightsEmu/releases/tag/v0.5.5)（多开管理 UI 延后，底层实例隔离已预留）。 |
 
 ---
 
@@ -59,14 +59,25 @@
 | **crDroid 13.1**（`205855` +Phase 6 & T4） | **54.82 FPS** (`93.9%`) | **55.62 FPS** (`93.9%`) | **49.79 FPS** (`82.4%`) | `533.23 ms` (`216.67 ms` 战内) | `223.64s` / `9516.5 MiB` | 音频事件增量全 `0` |
 | **crDroid 13.1**（`223617` +Phase 6, T4 & ASG） | **55.05 FPS** (`92.8%`) | **55.53 FPS** (`92.3%`) | **45.39 FPS** (`71.1%`) | **76.90 ms** | `207.31s` / `8628.3 MiB` | `virtio25-control 449.8/s`；高峰波次因未移植 `glUnmapBuffer` 跳过补丁 `GfxU` 达 `420–470 ms/s` |
 
+### 3.3 Stage 5 产品化里程碑明细（M5.1–M5.5）
+
+| 里程碑 | 提交 | 核心交付 | 验证情况 |
+|---|---|---|---|
+| **M5.1** | `cdd46ed` | `gfxstream` 按需双缓冲命名共享内存（`Local\lae-fb-<id>`）+ 静态链接 `/MT` 的 `external_renderer_ipc.dll` | MAA 截图增强实测 1–2 ms，窗口最小化仍可用 |
+| **M5.2** | `fe766d8` | `crosvm` 控制命名管道（`\\.\pipe\lae-ctrl-<id>`）、`WS_CHILD` 嵌入（`LAE_PARENT_HWND`/`LAE_CHILD_RECT`）、MAA 触控增强 + `MuMuManager.exe`（`6.3.2.0`）、嵌入态 ACPI S5 关机 | MAA 触控增强与嵌入态安全关机实测通过 |
+| **M5.3** | `e69b23b` | `crosvm` 按键映射引擎与 XInput 手柄后端（`keymap_engine.rs`、`gamepad_xinput.rs`） | 后端实现完成，实时可视化调优合入 M5.5 |
+| **M5.4** | `14e5a4e` | 原生 Win11 Flutter 桌面启动器（零浏览器内核、云母主题、`WM_SIZING` 锁纵横比 + `WM_ENTERSIZEMOVE` 转发、`postedFrameSeq` 快速开机、`offline` ADB 自动恢复、`os error 1450` 自动重试） | 实机验收通过，拖动缩放丝滑 |
+| **M5.5** | `5bf8e96` | 可视化拖拽键位编辑器（30fps 三缓冲 SHM `PixelBufferTexture`）、穿透式 HUD（`F1` 开关）、Media Foundation 硬件 H.264 MP4 录屏、键盘焦点转发与 Alt-Tab 释放、便携模式与 `package-release.ps1` | `flutter analyze` 0 告警、`flutter test` 4/4 通过，发布 `v0.5.5` 整合包（SHA-256 校验通过） |
+
 ---
 
 ## 4. 未决项与限制
 
-1. **开源重构后暂未测试的环节**：`fetch-berberis-deps.sh` 外网全量拉取、`scripts/image/*` 改造后对真实镜像重打包、`launch-a17.ps1` 及整理后新编译产物的真机实测均暂未执行（详见 [README.md](README.md)）。
+1. **开源重构后暂未在空环境复测的环节**：`fetch-berberis-deps.sh` 外网全量拉取、`scripts/image/*` 改造后对真实镜像重打包与 `launch-a17.ps1` 尚未在空环境重跑（详见 [README.md](README.md)）。
 2. **crDroid 13.1 缺失 `glUnmapBuffer` 跳过补丁**：当前暂未移植验证，重压波次仍有较高 GPU 上传开销。
 3. **单核 JIT 算力天花板**：峰值波次 `UnityMain` 仍接近单核打满（~929 ms/s），`syscall` 路径等仍有继续优化空间。
-4. **Stage 5 产品层**：键位映射、手柄、多开管理与 GUI 启动器尚未开发。
+4. **多开管理 UI 面板**：底层端口、命名管道与共享内存已按 `LAE_INSTANCE_ID` 隔离，多开可视化管理 UI 待后续迭代。
+5. **Debug 运行库依赖待清理**：整合包中 `bin\r8Brain.dll` 暂依赖 `ucrtbased.dll` / `vcruntime140d.dll`，后续版本将重编为纯 Release 构建以移除调试运行库。
 
 ---
 
@@ -74,5 +85,10 @@
 
 - **Stage 0–3**: Completed across Alpine (`STAGE1_READY`), Ubuntu Stage 2 (`vkmark 5004`, `4096/4096` exact pixel readback), and A13 / A15 / A16 / A17 / crDroid 13.1 Android boots.
 - **Stage 4**: Playable on **Android 17 (`57.51 FPS`, `95.4%` locked 60)** and **crDroid 13.1 Tablet (`55.53 FPS`, `92.3%` locked 60)** in *Arknights* stage 14-21 pure combat (4 physical cores pinned) with open-source **DigitalisX64** + `patches/0016` & `0018`, 200 MHz Hyper-V LAPIC, `while let` WASAPI audio (`0` XRUN), Phase 6 batching, SLIRP `MTU=16000` (`adb push 1136.9 MB/s`), and persistent `GFXSCA01` `ShaderCache`.
-- **Stage 5**: Not started (product layer: key/controller mapping, multi-instance, GUI launcher, screen recording, and MAA screenshot enhancement).
-- **Open-Source Hygiene & Untested Scope**: Licensed under **GNU GPLv3**. All Rust Release build warnings are fixed (`0` warnings) and clean-clone builds (`build-gfxstream.sh` + `build-crosvm.sh`) plus unit tests (`net_util` `7/7`, `win_audio` `36/36`) pass; however, `fetch-berberis-deps.sh` clean-directory build, `scripts/image/*` path-generalized runs, crDroid 13.1's `glUnmapBuffer` port, and live post-cleanup boot/combat regression are **not yet tested**.
+- **Stage 5 (Completed — M5.1–M5.5 / [`v0.5.5`](https://github.com/long45343/Oh-My-ArknightsEmu/releases/tag/v0.5.5))**:
+  - `M5.1` (`cdd46ed`): `gfxstream` on-demand double-buffered SHM (`Local\lae-fb-<id>`) + `/MT` `external_renderer_ipc.dll` (1–2 ms MAA screencap, works minimized).
+  - `M5.2` (`fe766d8`): `crosvm` Named Pipe control server (`\\.\pipe\lae-ctrl-<id>`), `WS_CHILD` embedding, MAA touch IPC + `MuMuManager.exe` (`6.3.2.0`), clean ACPI S5 shutdown.
+  - `M5.3` (`e69b23b`): Keymap engine & XInput gamepad backend (`keymap_engine.rs`, `gamepad_xinput.rs`).
+  - `M5.4` (`14e5a4e`): Native Win11 Flutter desktop shell (zero browser engine, Mica theme, smooth aspect-locked resize, fast `postedFrameSeq` boot, stale-offline ADB recovery, `os error 1450` retry).
+  - `M5.5` (`5bf8e96`): Visual drag-and-drop Keymap Editor (30fps triple-buffered SHM texture), click-through HUD (`F1` toggle), Media Foundation hardware H.264 MP4 recorder, key forwarding + Alt-Tab release, portable mode + `package-release.ps1`, published as `v0.5.5` (`flutter analyze` clean, `flutter test` 4/4).
+- **Open Items & Limits**: Clean-env re-runs of `fetch-berberis-deps.sh`, `scripts/image/*`, and `launch-a17.ps1` remain untested; crDroid 13.1 still lacks A17's `glUnmapBuffer` bypass patch; single-core JIT headroom remains tight in peak waves; multi-instance manager UI is deferred (instance-ID isolation is already reserved); `bin/r8Brain.dll` still references Debug CRT DLLs (`ucrtbased.dll` / `vcruntime140d.dll`) and should be rebuilt as pure Release.

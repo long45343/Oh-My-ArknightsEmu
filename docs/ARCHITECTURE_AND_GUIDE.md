@@ -68,6 +68,34 @@ Building `libberberis_arm64.so` in WSL (recommended ext4 staging) or hybrid Wind
 - WSL local ext4 build (`BERBERIS_BUILD=/tmp/bb`): `wsl -u root -- bash scripts/build/berberis_build_wsl.sh all`
 - Full Digitalis build helper: `wsl -u root -- bash scripts/build/digitalis-build.sh --init` / `--fast` / `--test`
 
+### 1.5 Building MAA IPC & MuMu12 Shim (`scripts/build/build-maa-ipc.sh`)
+
+```bash
+bash scripts/build/build-maa-ipc.sh
+```
+
+Builds the MuMu12-compatible IPC bridge and shim directly into `build/crosvm-target/release/shell/`:
+- `shell/sdk/external_renderer_ipc.dll` (statically linked `/MT`, depends only on `KERNEL32.dll`, reads `Local\lae-fb-<id>` double-buffered SHM for 1–2 ms screencaps).
+- `shell/MuMuManager.exe` (reports `6.3.2.0` compatibility metadata and routes MAA touch commands into `\\.\pipe\lae-ctrl-<id>`).
+
+### 1.6 Building Flutter Desktop Shell (`scripts/build/build-ui.sh`) & Packaging (`scripts/build/package-release.ps1`)
+
+```bash
+bash scripts/build/build-ui.sh
+```
+
+`build-ui.sh` invokes `cmake -G Ninja` with MSVC `cl.exe`, `rc.exe`, and `mt.exe` directly — bypassing MSBuild `MSB8036` errors (missing UWP `UAP.props`) on minimal Desktop-only Windows SDK installations. `flutter.bat` is resolved automatically from `FLUTTER_BAT`, `FLUTTER_ROOT`, or `PATH`. `Runner.rc` embeds `runner.exe.manifest` directly as `RT_MANIFEST` (`1 24`) alongside `/MANIFEST:NO` to avoid `LNK1327` / `RC2135`.
+
+To assemble a standalone portable release directory (and optional `.7z`/`.zip` archive):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build/package-release.ps1 -Version 0.5.5 -IncludeImages -CreateArchive
+```
+
+Both `lae_bridge.cpp` and `scripts/launch/{common,launch-crdroid13}.ps1` auto-detect layout:
+- **Dev repository**: `build\crosvm-target\release\crosvm.exe` + `guest\crdroid13\crdroid13-disk.img`.
+- **Portable release**: `bin\crosvm.exe` (plus bundled `bin\adb.exe`, `bin\adbkey`, and `bin\shell\*`) + `images\disk.qcow2` (`vendor.img`, `initrd.cpio`, `kernel`).
+
 ---
 
 ## 2. Core Engine Architecture & Key Fixes
@@ -106,6 +134,16 @@ Building `libberberis_arm64.so` in WSL (recommended ext4 staging) or hybrid Wind
 - **Graceful Shutdown**: Closing the crosvm window triggers `CROSVM_WINDOW_CLOSE_CMD` asynchronously (`adb ... setprop sys.powerctl shutdown`), giving clean ACPI S5 power-off (~2s) before fallback kill timeout (`CROSVM_WINDOW_CLOSE_TIMEOUT_SECS`, default 60s).
 - **Input**: Pass `--input "mouse[path=/dev/input/event0]"` and `--input "multi-touch[path=/dev/input/event1,name=crosvm-touch]"` without explicit touch `width/height` so coordinates align automatically with `--gpu displays=`.
 
+### 2.6 Product Shell, MAA IPC, Keymap & Recording Architecture (Stage 5)
+
+- **On-Demand SHM Frame Export (`ShmFrameExporter` / `Local\lae-fb-<id>`)**: `gfxstream` exports frames into double-buffered Named Shared Memory on demand using a seqlock header, enabling 1–2 ms screencaps for MAA, PNG screenshots (`pictures\`), and recording even when the window is occluded or minimized. Readers on `FILE_MAP_READ` views must use naturally-atomic x64 volatile 64-bit loads + `MemoryBarrier()`, never `InterlockedCompareExchange64`.
+- **Control Named Pipe (`\\.\pipe\lae-ctrl-<id>`)**: `crosvm`'s `control_pipe.rs` serves JSON commands for window rect/visibility updates, MAA touch injection, runtime keymap hot-reload (`load_keymap` / `set_keymap` / `set_keymap_enabled`), status polling, and graceful shutdown.
+- **Native `WS_CHILD` Embedding & Smooth Resizing**: Passing `LAE_PARENT_HWND` and `LAE_CHILD_RECT` embeds the `crosvm` rendering HWND directly inside the Flutter Win32 host window (`FLUTTERVIEW` sits underneath in Z-order with zero extra VRAM copies during gameplay). Aspect ratio is enforced via `WM_SIZING`, `WM_ENTERSIZEMOVE`/`WM_EXITSIZEMOVE` are forwarded to the child HWND (preventing swapchain rebuild storms during drag), and resize updates call `SetWindowPos(..., SWP_ASYNCWINDOWPOS)` directly. Keyboard events (`WM_KEYDOWN`/`WM_KEYUP`) are forwarded to `crosvm_hwnd_` with `WM_ACTIVATE(WA_INACTIVE)` release on Alt-Tab.
+- **Visual Keymap Editor, HUD & Hardware Recording**:
+  - `lae_shm_texture.{h,cpp}` exposes a triple-buffered 30fps `FlutterDesktopPixelBuffer` texture behind the drag-and-drop Keymap Editor (`ui/lib/widgets/keymap_editor.dart`).
+  - `lae_hud_overlay.{h,cpp}` renders premultiplied-ARGB keycaps on a click-through `WS_EX_LAYERED | WS_EX_TRANSPARENT` popup toggled via `F1` or Settings.
+  - `lae_recorder.{h,cpp}` converts SHM RGBA frames to BT.709 NV12 and encodes H.264 MP4 via Windows Media Foundation `IMFSinkWriter` (`MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS`, with software MFT fallback and clean `Finalize()`).
+
 ---
 
 ## 3. Guest Disk & Image Tooling (`scripts/image/`)
@@ -140,7 +178,7 @@ Guest partitions live under a local (untracked) `guest/<profile>/` directory usi
 
 ---
 
-## 5. Pitfall Reference (`K1`–`K40`)
+## 5. Pitfall Reference (`K1`–`K45`)
 
 | # | Symptom | Root Cause | Resolution |
 |---|---|---|---|
@@ -167,6 +205,11 @@ Guest partitions live under a local (untracked) `guest/<profile>/` directory usi
 | K38 | `--no-smt` still shows HT siblings on AMD | AMD `0x8000_001E` topology leaf unmasked | Masked in `cpuid.rs` / `whpx` + `--cpu-affinity 0=0:1=2:2=4:3=6` |
 | K39 | Game crashes ~6s after attaching `strace` | Anti-debug `ptrace` check | Never attach `strace`/`ptrace`; use `simpleperf` + `ftrace` |
 | K40 | `GFXSTREAM_ASG_SPIN_US > 0` wastes CPU | RenderThread spin burns ~0.36 host core without FPS gain | Keep default `0` |
+| K41 | `flutter build windows` fails with `MSB8036` (`UAP.props`), missing `winuser.rh`, or `LNK1327` | Minimal Desktop-only WinSDK lacks UWP props and `winuser.rh`; CMake manifest embed fails on temp files | Use `scripts/build/build-ui.sh` (Ninja + MSVC), `#if __has_include(<winuser.rh>)`, `1 24` manifest in `Runner.rc`, and `/MANIFEST:NO` |
+| K42 | `lae_ui.exe` crashes with `0xC0000005` reading SHM seqlock | `InterlockedCompareExchange64` issues a write cycle (`lock cmpxchgq`) on `FILE_MAP_READ` (`PAGE_READONLY`) memory | Use naturally-atomic x64 volatile 64-bit load + `MemoryBarrier()` |
+| K43 | Flutter tooltips/menus clipped behind embedded VM screen | `crosvm` `WS_CHILD` sits above `FLUTTERVIEW` in Win32 Z-order | Render rail tooltips as native `WS_POPUP | WS_EX_TOPMOST` and power menu via `TrackPopupMenuEx` |
+| K44 | Choppy window drag-resizing inside embedded host | `crosvm` never sees `WM_ENTERSIZEMOVE`/`WM_EXITSIZEMOVE` and rebuilds ANGLE/Vulkan swapchain every pixel | Forward size-move messages to `crosvm_hwnd_`, apply `WM_SIZING` aspect lock, and reposition with `SWP_ASYNCWINDOWPOS` |
+| K45 | 3-button nav stops responding and shutdown hangs ~30s after VM restart | Persistent `adb` server holds stale TCP `127.0.0.1:6520 offline` entry | Auto-run `adb disconnect` + `adb connect` on connection/offline errors in `AdbService` and `common.ps1` `CROSVM_WINDOW_CLOSE_CMD` |
 
 ---
 

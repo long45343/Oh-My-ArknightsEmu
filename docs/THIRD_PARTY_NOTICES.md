@@ -8,8 +8,8 @@
 
 | 组件 | 路径 | 上游许可证 | 说明 / 基于版本 |
 |---|---|---|---|
-| **crosvm** | [`src/crosvm/`](../src/crosvm) | BSD-3-Clause | 基于 commit `c41a3d34c2a0074262ae7f4630a5b45f7cb586ad`（2026-11-21），含 Windows WHPX、200 MHz LAPIC、显示、WASAPI 音频、`virtio-snd` 与 SLIRP 高速网络修改。 |
-| **AOSP gfxstream / aemu / angle / flatbuffers / libdrm** | [`src/aosp/`](../src/aosp) | Apache-2.0 / BSD / MIT | 含 C++20 适配、Vulkan 设备扩展白名单（`0012`）、`GFXSTREAM_ASG_BUFFER_MB` 与 `GFXSCA01` 持久化着色器缓存；详细声明见 `src/aosp/hardware/google/gfxstream/LICENSE`。 |
+| **crosvm** | [`src/crosvm/`](../src/crosvm) | BSD-3-Clause | 基于 commit `c41a3d34c2a0074262ae7f4630a5b45f7cb586ad`（2026-11-21），含 Windows WHPX、200 MHz LAPIC、显示、WASAPI 音频、`virtio-snd`、SLIRP 高速网络、命名管道控制端、`WS_CHILD` 嵌入、按键映射引擎与 XInput 手柄后端修改。 |
+| **AOSP gfxstream / aemu / angle / flatbuffers / libdrm** | [`src/aosp/`](../src/aosp) | Apache-2.0 / BSD / MIT | 含 C++20 适配、Vulkan 设备扩展白名单（`0012`）、`GFXSTREAM_ASG_BUFFER_MB`、`GFXSCA01` 持久化着色器缓存与按需共享内存帧导出（`ShmFrameExporter`）；详细声明见 `src/aosp/hardware/google/gfxstream/LICENSE`。 |
 | **Windows gfxstream 参考快照** | [`src/ref-gfxstream-win/`](../src/ref-gfxstream-win) | Apache-2.0 | 早期 Windows 端调试对照快照。 |
 | **berberis-shim** | [`src/berberis-shim/`](../src/berberis-shim) | Apache-2.0 | 脱离 Soong 用 NDK 独立编译 `libberberis_arm64.so` 的极简桩库。 |
 
@@ -31,3 +31,10 @@
 | `src/aosp-extra/libziparchive` | `https://android.googlesource.com/platform/system/libziparchive` | `2c0111226f2a666d416afb1ece6ff25906aea850` | Apache-2.0 |
 | `src/aosp-extra/lnh` | `https://android.googlesource.com/platform/libnativehelper` | `aef2939781fc0b57b4477df7160935cdf5697919` | Apache-2.0 |
 | `src/aosp-extra/native_bridge_support` | `https://android.googlesource.com/platform/frameworks/libs/native_bridge_support` | `b41bf84a958aad713dd7f1e3e0b9f39a03701b4d` | Apache-2.0 |
+
+## 3. 桌面启动器与发行包相关组件
+
+| 组件 | 位置 / 用途 | 许可证 | 说明 |
+|---|---|---|---|
+| **Flutter Engine / Dart SDK** | [`ui/`](../ui)（桌面启动器） | BSD-3-Clause | 原生 Win11 桌面 UI 框架，零浏览器内核、零第三方 Win32 插件依赖。 |
+| **crDroid 13.1 / AOSP (Cuttlefish)** | Release 便携整合包 `images/`（可选） | Apache-2.0 / GPLv2 | 预构建平板镜像，配合开源转译方案 DigitalisX64，不含闭源商业转译库。 |
