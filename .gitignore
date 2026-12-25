@@ -83,3 +83,12 @@ __pycache__/
 local.properties
 *.local
 .env.local
+
+# ---- User captures and Flutter UI build outputs ----
+/pictures/
+/videos/
+/ui/build/
+/ui/.dart_tool/
+/ui/.flutter-plugins
+/ui/.flutter-plugins-dependencies
+/ui/windows/flutter/ephemeral/

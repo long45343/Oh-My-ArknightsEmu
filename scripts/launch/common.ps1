@@ -76,7 +76,7 @@ function Invoke-LongAndroidVm {
     if (-not $env:CROSVM_WINDOW_CLOSE_CMD) {
         $adbExe = Find-AdbExecutable -RepoRoot $repoRoot
         if ($adbExe) {
-            $env:CROSVM_WINDOW_CLOSE_CMD = ('"{0}" connect 127.0.0.1:{1} >nul 2>&1 & "{0}" -s 127.0.0.1:{1} shell setprop sys.powerctl shutdown' -f $adbExe, $AdbPort)
+            $env:CROSVM_WINDOW_CLOSE_CMD = ('"{0}" -s 127.0.0.1:{1} shell setprop sys.powerctl shutdown || ("{0}" disconnect 127.0.0.1:{1} >nul 2>&1 & "{0}" connect 127.0.0.1:{1} >nul 2>&1 & "{0}" -s 127.0.0.1:{1} shell setprop sys.powerctl shutdown)' -f $adbExe, $AdbPort)
         }
     }
     if (-not $env:CROSVM_WINDOW_CLOSE_TIMEOUT_SECS) {
@@ -89,7 +89,23 @@ function Invoke-LongAndroidVm {
     $env:GFXSTREAM_VSYNC_HZ = $dr
 
     $cpus = if ($env:CPUS) { $env:CPUS } else { "4" }
-    $cpuAffinity = if ($null -ne $env:CPU_AFFINITY) { $env:CPU_AFFINITY } elseif ($cpus -eq "4") { "0=0:1=2:2=4:3=6" } else { "" }
+    $noSmt = if ($env:LAE_NO_SMT -eq "0") { $false } else { $true }
+    $cpuAffinity = ""
+    if ($env:CPU_AFFINITY -and $env:CPU_AFFINITY -ne "none") {
+        $cpuAffinity = $env:CPU_AFFINITY
+    } elseif ($env:CPU_AFFINITY -eq "none" -or $env:LAE_PIN_CORES -eq "0") {
+        $cpuAffinity = ""
+    } elseif ($env:LAE_PIN_CORES -eq "1") {
+        $maxPhys = [Math]::Max(1, [Math]::Floor([Environment]::ProcessorCount / 2))
+        $pinCount = [Math]::Min([int]$cpus, $maxPhys)
+        $pairs = @()
+        for ($i = 0; $i -lt $pinCount; $i++) {
+            $pairs += ("{0}={1}" -f $i, ($i * 2))
+        }
+        $cpuAffinity = ($pairs -join ":")
+    } elseif ($cpus -eq "4") {
+        $cpuAffinity = "0=0:1=2:2=4:3=6"
+    }
     $glTransport = if ($env:GLTRANSPORT) { $env:GLTRANSPORT } else { "virtio-gpu-asg" }
     $externalBlob = if ($env:EXTERNAL_BLOB) { $env:EXTERNAL_BLOB } else { "true" }
     $rendererFeatures = if ($env:RENDERER_FEATURES) { $env:RENDERER_FEATURES } else { "AsyncComposeSupport:enabled" }
@@ -153,8 +169,11 @@ function Invoke-LongAndroidVm {
 
     $crosvmArgs = @(
         "--log-level", "debug", "run-mp",
-        "--cpus", $cpus, "--mem", $memMb, "--no-smt"
+        "--cpus", $cpus, "--mem", $memMb
     )
+    if ($noSmt) {
+        $crosvmArgs += "--no-smt"
+    }
     if ($cpuAffinity) {
         $crosvmArgs += @("--cpu-affinity", $cpuAffinity)
     }
@@ -180,6 +199,10 @@ function Invoke-LongAndroidVm {
         return
     }
 
-    Enable-DpiAwareness
+    if (-not $env:LAE_PARENT_HWND) {
+        Enable-DpiAwareness
+    }
     & $bin @crosvmArgs
+    $exitCode = $LASTEXITCODE
+    exit $exitCode
 }
