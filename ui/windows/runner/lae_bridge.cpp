@@ -1313,7 +1313,8 @@ flutter::EncodableMap LaeBridge::GetEnvironmentInfo() const {
 
   bool has_crdroid13 =
       !repo_root.empty() &&
-      (PathExists(JoinPath(repo_root, L"guest\\crdroid13\\crdroid13-disk.img")) ||
+      (PathExists(JoinPath(repo_root, L"guest\\crdroid13\\crdroid13-disk.qcow2")) ||
+       PathExists(JoinPath(repo_root, L"guest\\crdroid13\\crdroid13-disk.img")) ||
        PathExists(JoinPath(repo_root, L"images\\disk.qcow2")) ||
        PathExists(JoinPath(repo_root, L"images\\disk.img")));
 
