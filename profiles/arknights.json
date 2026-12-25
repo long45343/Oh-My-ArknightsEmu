@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "name": "Arknights Default (16:9)",
+  "enabled": true,
+  "toggle_key": "F1",
+  "bindings": [
+    {
+      "kind": "tap",
+      "id": "pause",
+      "label": "Pause",
+      "key": "Space",
+      "gamepad": "Start",
+      "x": 0.945,
+      "y": 0.068
+    },
+    {
+      "kind": "tap",
+      "id": "speed_2x",
+      "label": "2x Speed",
+      "key": "Tab",
+      "gamepad": "Back",
+      "x": 0.878,
+      "y": 0.068
+    },
+    {
+      "kind": "tap",
+      "id": "skill",
+      "label": "Skill",
+      "key": "E",
+      "gamepad": "X",
+      "x": 0.725,
+      "y": 0.655
+    },
+    {
+      "kind": "tap",
+      "id": "retreat",
+      "label": "Retreat",
+      "key": "Q",
+      "gamepad": "Y",
+      "x": 0.315,
+      "y": 0.425
+    },
+    {
+      "kind": "key_remap",
+      "id": "android_back",
+      "label": "Back",
+      "key": "Esc",
+      "gamepad": "B",
+      "linux_code": 158
+    }
+  ]
+}

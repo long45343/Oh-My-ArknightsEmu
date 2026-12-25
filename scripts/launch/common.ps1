@@ -50,6 +50,7 @@ function Invoke-LongAndroidVm {
         [string]$DefaultLogName = "android",
         [int]$AdbPort = 6520,
         [int]$InstanceId = 0,
+        [string]$KeymapPath = "",
         [switch]$DryRun
     )
 
@@ -60,6 +61,9 @@ function Invoke-LongAndroidVm {
 
     $env:ANGLE_DEFAULT_PLATFORM = if ($env:ANGLE_DEFAULT_PLATFORM) { $env:ANGLE_DEFAULT_PLATFORM } else { "vulkan" }
     $env:LAE_INSTANCE_ID = if ($env:LAE_INSTANCE_ID) { $env:LAE_INSTANCE_ID } else { "$InstanceId" }
+    if ($KeymapPath) {
+        $env:LAE_KEYMAP_PATH = $KeymapPath
+    }
     if (-not $env:GFXSTREAM_SHADER_CACHE_PATH) {
         $env:GFXSTREAM_SHADER_CACHE_PATH = Join-Path $repoRoot "cache\shader_cache.bin"
     }

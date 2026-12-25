@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 mod control_pipe;
+mod gamepad_xinput;
 mod keyboard_input_manager;
+mod keymap_engine;
 mod math_util;
 mod mouse_input_manager;
 pub mod surface;

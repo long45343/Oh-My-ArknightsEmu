@@ -70,9 +70,46 @@ bool sendPipeLine(int index, const std::string& line, std::string& replyOut, dou
     return !replyOut.empty();
 }
 
-int runPipeTest(int index, bool doTap, int tapX, int tapY) {
+std::string jsonEscape(const std::wstring& ws) {
+    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 1) {
+        return "";
+    }
+    std::string utf8(static_cast<size_t>(utf8Len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, utf8.data(), utf8Len, nullptr, nullptr);
+    std::string out;
+    out.reserve(utf8.size() + 8);
+    for (char c : utf8) {
+        if (c == '\\' || c == '"') {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+int runPipeTest(int index, bool doTap, int tapX, int tapY, bool getKeymap,
+                const std::wstring& loadKeymapPath) {
     std::string reply;
     double rtt = 0.0;
+    if (getKeymap) {
+        if (!sendPipeLine(index, R"({"cmd":"get_keymap"})", reply, rtt)) {
+            std::fprintf(stderr, "[FAIL] get_keymap failed (%lu)\n", GetLastError());
+            return 1;
+        }
+        std::printf("[PASS] get_keymap (%.3f ms): %s\n", rtt, reply.c_str());
+        return 0;
+    }
+    if (!loadKeymapPath.empty()) {
+        std::string cmd =
+            std::string(R"({"cmd":"load_keymap","path":")") + jsonEscape(loadKeymapPath) + "\"}";
+        if (!sendPipeLine(index, cmd, reply, rtt)) {
+            std::fprintf(stderr, "[FAIL] load_keymap failed (%lu)\n", GetLastError());
+            return 1;
+        }
+        std::printf("[PASS] load_keymap (%.3f ms): %s\n", rtt, reply.c_str());
+        return reply.find("\"ok\":true") != std::string::npos ? 0 : 1;
+    }
     if (!sendPipeLine(index, R"({"cmd":"status"})", reply, rtt)) {
         std::fprintf(stderr, "[FAIL] Failed to connect to \\\\.\\pipe\\lae-ctrl-%d (%lu)\n", index,
                      GetLastError());
@@ -291,10 +328,12 @@ int wmain(int argc, wchar_t** argv) {
     bool pipeTest = false;
     bool embed = false;
     bool doTap = false;
+    bool getKeymap = false;
     int index = 0;
     int tapX = 0;
     int tapY = 0;
     std::wstring cmd;
+    std::wstring loadKeymapPath;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -302,6 +341,12 @@ int wmain(int argc, wchar_t** argv) {
             pipeTest = true;
         } else if (arg == L"--embed") {
             embed = true;
+        } else if (arg == L"--get-keymap") {
+            pipeTest = true;
+            getKeymap = true;
+        } else if (arg == L"--load-keymap" && i + 1 < argc) {
+            pipeTest = true;
+            loadKeymapPath = argv[++i];
         } else if (arg == L"--index" && i + 1 < argc) {
             index = _wtoi(argv[++i]);
         } else if (arg == L"--tap" && i + 2 < argc) {
@@ -311,16 +356,19 @@ int wmain(int argc, wchar_t** argv) {
         } else if (arg == L"--cmd" && i + 1 < argc) {
             cmd = argv[++i];
         } else {
-            std::fwprintf(stderr,
-                          L"Usage:\n"
-                          L"  lae_embed_test.exe --pipe-test [--index N] [--tap X Y]\n"
-                          L"  lae_embed_test.exe --embed [--index N] --cmd \"<launch command>\"\n");
+            std::fwprintf(
+                stderr,
+                L"Usage:\n"
+                L"  lae_embed_test.exe --pipe-test [--index N] [--tap X Y]\n"
+                L"  lae_embed_test.exe --get-keymap [--index N]\n"
+                L"  lae_embed_test.exe --load-keymap PATH [--index N]\n"
+                L"  lae_embed_test.exe --embed [--index N] --cmd \"<launch command>\"\n");
             return 2;
         }
     }
 
     if (pipeTest) {
-        return runPipeTest(index, doTap, tapX, tapY);
+        return runPipeTest(index, doTap, tapX, tapY, getKeymap, loadKeymapPath);
     }
     if (embed) {
         return runEmbedHost(index, cmd);

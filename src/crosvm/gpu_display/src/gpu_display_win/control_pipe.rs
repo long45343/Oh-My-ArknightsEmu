@@ -55,15 +55,16 @@ use winapi::um::winnt::TOKEN_USER;
 use winapi::um::winnt::TokenUser;
 use winapi::um::winuser::PostMessageW;
 
+use super::keymap_engine::KeymapProfile;
 use super::window_message_processor::WM_USER_HANDLE_CONTROL_COMMAND_INTERNAL;
 
 pub(crate) const DEFAULT_EXTERNAL_TOUCH_SLOT: i32 = 8;
-pub(crate) const MIN_EXTERNAL_TOUCH_SLOT: i32 = 1;
+pub(crate) const MIN_EXTERNAL_TOUCH_SLOT: i32 = 8;
 pub(crate) const MAX_EXTERNAL_TOUCH_SLOT: i32 = 17;
 const PIPE_BUF_BYTES: DWORD = 65536;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub(crate) enum ControlCommand {
     Ping,
@@ -89,6 +90,16 @@ pub(crate) enum ControlCommand {
     },
     SetVisible {
         visible: bool,
+    },
+    GetKeymap,
+    SetKeymap {
+        profile: KeymapProfile,
+    },
+    LoadKeymap {
+        path: String,
+    },
+    SetKeymapEnabled {
+        enabled: bool,
     },
     Shutdown,
 }
@@ -534,12 +545,39 @@ mod tests {
     }
 
     #[test]
-    fn slot_clamping_avoids_mouse_slot_zero() {
+    fn slot_clamping_avoids_mouse_and_keymap_slots() {
         assert_eq!(clamp_external_touch_slot(None), 8);
-        assert_eq!(clamp_external_touch_slot(Some(-5)), 1);
-        assert_eq!(clamp_external_touch_slot(Some(0)), 1);
+        assert_eq!(clamp_external_touch_slot(Some(-5)), 8);
+        assert_eq!(clamp_external_touch_slot(Some(0)), 8);
+        assert_eq!(clamp_external_touch_slot(Some(3)), 8);
         assert_eq!(clamp_external_touch_slot(Some(8)), 8);
+        assert_eq!(clamp_external_touch_slot(Some(17)), 17);
         assert_eq!(clamp_external_touch_slot(Some(99)), 17);
+    }
+
+    #[test]
+    fn parse_keymap_control_commands() {
+        let gk: ControlCommand = serde_json::from_str(r#"{"cmd":"get_keymap"}"#).unwrap();
+        assert_eq!(gk, ControlCommand::GetKeymap);
+
+        let lk: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"load_keymap","path":"E:/p.json"}"#).unwrap();
+        assert_eq!(
+            lk,
+            ControlCommand::LoadKeymap {
+                path: "E:/p.json".into()
+            }
+        );
+
+        let en: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"set_keymap_enabled","enabled":false}"#).unwrap();
+        assert_eq!(en, ControlCommand::SetKeymapEnabled { enabled: false });
+
+        let sk: ControlCommand = serde_json::from_str(
+            r#"{"cmd":"set_keymap","profile":{"name":"ark","enabled":true,"bindings":[]}}"#,
+        )
+        .unwrap();
+        assert!(matches!(sk, ControlCommand::SetKeymap { .. }));
     }
 
     #[test]

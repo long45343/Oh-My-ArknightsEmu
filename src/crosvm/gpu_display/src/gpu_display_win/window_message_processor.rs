@@ -88,6 +88,12 @@ pub(crate) const WM_USER_HANDLE_DISPLAY_MESSAGE_INTERNAL: UINT = WM_USER + 2;
 /// `lParam` is a heap-allocated `ControlRequest` transferred to the receiver.
 pub(crate) const WM_USER_HANDLE_CONTROL_COMMAND_INTERNAL: UINT = WM_USER + 3;
 
+/// Thread message carrying a heap-allocated `GamepadSnapshot` from `GamepadPoller`.
+pub(crate) const WM_USER_HANDLE_GAMEPAD_STATE_INTERNAL: UINT = WM_USER + 4;
+
+/// Thread message fired periodically by `KeymapTicker` while swipe/repeat actions are active.
+pub(crate) const WM_USER_HANDLE_KEYMAP_TICK_INTERNAL: UINT = WM_USER + 5;
+
 /// Struct for resources used for Surface creation.
 pub struct SurfaceResources {
     pub display_event_dispatcher: DisplayEventDispatcher,

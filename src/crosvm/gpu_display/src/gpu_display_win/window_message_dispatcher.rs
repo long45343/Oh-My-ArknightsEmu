@@ -7,8 +7,10 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::marker::PhantomPinned;
 use std::os::raw::c_void;
+use std::path::Path;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::time::Instant;
 use std::ptr::null_mut;
 
 use anyhow::bail;
@@ -40,15 +42,23 @@ use winapi::um::winuser::SWP_NOZORDER;
 use winapi::um::winuser::SWP_SHOWWINDOW;
 use winapi::um::winuser::SW_HIDE;
 use winapi::um::winuser::SW_SHOWNA;
+use winapi::um::winuser::WM_ACTIVATE;
 use winapi::um::winuser::WM_CLOSE;
 use winapi::um::winuser::WM_INPUT;
+use winapi::um::winuser::WM_KEYDOWN;
+use winapi::um::winuser::WM_KEYUP;
 use winapi::um::winuser::WM_NCDESTROY;
 
 use super::control_pipe::clamp_external_touch_slot;
 use super::control_pipe::ControlCommand;
 use super::control_pipe::ControlPipeServer;
 use super::control_pipe::ControlRequest;
+use super::gamepad_xinput::GamepadPoller;
+use super::gamepad_xinput::KeymapTicker;
 use super::keyboard_input_manager::KeyboardInputManager;
+use super::keymap_engine::GamepadSnapshot;
+use super::keymap_engine::KeymapAction;
+use super::keymap_engine::KeymapEngine;
 use super::window::BasicWindow;
 use super::window::GuiWindow;
 use super::window::MessageOnlyWindow;
@@ -197,7 +207,10 @@ pub(crate) struct WindowMessageDispatcher {
     gpu_main_display_tube: Option<Rc<Tube>>,
     close_requested_event: Event,
     control_pipe: Option<ControlPipeServer>,
-    external_touch_slots: u32,
+    keymap_engine: KeymapEngine,
+    gamepad_poller: Option<GamepadPoller>,
+    keymap_ticker: Option<KeymapTicker>,
+    virtual_touch_slots: u32,
     // The dispatcher is pinned so that its address in the memory won't change, and it is always
     // safe to use the pointer to it stored in the window.
     _pinned_marker: PhantomPinned,
@@ -234,7 +247,10 @@ impl WindowMessageDispatcher {
             gpu_main_display_tube,
             close_requested_event,
             control_pipe: None,
-            external_touch_slots: 0,
+            keymap_engine: KeymapEngine::new(),
+            gamepad_poller: None,
+            keymap_ticker: None,
+            virtual_touch_slots: 0,
             _pinned_marker: PhantomPinned,
         });
         dispatcher
@@ -245,11 +261,25 @@ impl WindowMessageDispatcher {
             .as_mut()
             .create_window_resources(gui_windows)
             .context(CONTEXT_MESSAGE)?;
-        // SAFETY: we only store `control_pipe` without moving the pinned dispatcher.
+        // SAFETY: we only update internal fields without moving the pinned dispatcher.
         unsafe {
             let this = dispatcher.as_mut().get_unchecked_mut();
+            if let Ok(path) = std::env::var("LAE_KEYMAP_PATH") {
+                if !path.trim().is_empty() {
+                    match this.keymap_engine.load_from_file(Path::new(path.trim())) {
+                        Ok(_) => info!(
+                            "Loaded keymap profile {:?} ({} bindings)",
+                            this.keymap_engine.profile().name,
+                            this.keymap_engine.profile().bindings.len()
+                        ),
+                        Err(e) => base::warn!("Failed to load LAE_KEYMAP_PATH={:?}: {:#}", path, e),
+                    }
+                }
+            }
             if let Some(router_hwnd) = this.message_router_window.as_ref().map(|r| r.handle()) {
                 this.control_pipe = ControlPipeServer::start(router_hwnd);
+                this.gamepad_poller = GamepadPoller::start(router_hwnd);
+                this.keymap_ticker = KeymapTicker::start(router_hwnd);
             }
         }
         Ok(dispatcher)
@@ -331,6 +361,37 @@ impl WindowMessageDispatcher {
             return Some(ret);
         }
 
+        // Release any keymap-held virtual touches/keys when the window loses activation.
+        if packet.msg == WM_ACTIVATE && packet.w_param == 0 {
+            let actions = self.keymap_engine.release_all();
+            self.apply_keymap_actions(actions);
+            self.sync_keymap_ticker();
+        }
+
+        // Intercept regular key presses/releases (NOT WM_SYSKEYDOWN/UP) for the keymap engine.
+        if (packet.msg == WM_KEYDOWN || packet.msg == WM_KEYUP)
+            && self.in_use_gui_windows.contains_key(&hwnd)
+        {
+            let (gw, gh) = self
+                .in_use_gui_windows
+                .get(&hwnd)
+                .map(|p| p.virtual_display_size())
+                .unwrap_or((0, 0));
+            let vk = packet.w_param as u32;
+            let is_down = packet.msg == WM_KEYDOWN;
+            let is_repeat = is_down && (((packet.l_param >> 30) & 1) == 1);
+            let (consumed, actions) =
+                self.keymap_engine
+                    .handle_key(vk, is_down, is_repeat, gw, gh, Instant::now());
+            if !actions.is_empty() {
+                self.apply_keymap_actions(actions);
+            }
+            self.sync_keymap_ticker();
+            if consumed {
+                return Some(0);
+            }
+        }
+
         // Third, check if the message is targeting an in-use GUI window.
         self.in_use_gui_windows
             .get_mut(&hwnd)
@@ -408,6 +469,26 @@ impl WindowMessageDispatcher {
                 // SAFETY: ownership transferred from ControlPipeServer::dispatch_line.
                 let req = unsafe { Box::from_raw(l_param as *mut ControlRequest) };
                 self.handle_control_request(*req);
+            }
+            WM_USER_HANDLE_GAMEPAD_STATE_INTERNAL => {
+                // SAFETY: ownership transferred from GamepadPoller thread.
+                let snap = unsafe { Box::from_raw(l_param as *mut GamepadSnapshot) };
+                let (gw, gh) = self.primary_guest_size();
+                let actions = self
+                    .keymap_engine
+                    .handle_gamepad_state(&snap, gw, gh, Instant::now());
+                if !actions.is_empty() {
+                    self.apply_keymap_actions(actions);
+                }
+                self.sync_keymap_ticker();
+            }
+            WM_USER_HANDLE_KEYMAP_TICK_INTERNAL => {
+                let (gw, gh) = self.primary_guest_size();
+                let actions = self.keymap_engine.tick(gw, gh, Instant::now());
+                if !actions.is_empty() {
+                    self.apply_keymap_actions(actions);
+                }
+                self.sync_keymap_ticker();
             }
             WM_USER_SHUTDOWN_WNDPROC_THREAD_INTERNAL => {
                 let _trace_event =
@@ -714,6 +795,83 @@ impl WindowMessageDispatcher {
         }
     }
 
+    fn primary_guest_size(&self) -> (u32, u32) {
+        self.gui_window_handles
+            .first()
+            .and_then(|h| self.in_use_gui_windows.get(h))
+            .map(|p| p.virtual_display_size())
+            .unwrap_or((0, 0))
+    }
+
+    fn sync_keymap_ticker(&self) {
+        if let Some(ticker) = &self.keymap_ticker {
+            ticker.set_active(self.keymap_engine.needs_tick());
+        }
+    }
+
+    fn apply_keymap_actions(&mut self, actions: Vec<KeymapAction>) {
+        if actions.is_empty() {
+            return;
+        }
+        let primary_hwnd = match self.gui_window_handles.first().copied() {
+            Some(h) => h,
+            None => return,
+        };
+        let proc = match self.in_use_gui_windows.get(&primary_hwnd) {
+            Some(p) => p,
+            None => return,
+        };
+        let window = proc.window();
+        for action in actions {
+            match action {
+                KeymapAction::TouchDown { slot, x, y } => {
+                    self.virtual_touch_slots |= 1u32 << slot;
+                    self.display_event_dispatcher.dispatch(
+                        window,
+                        &[
+                            virtio_input_event::multitouch_slot(slot),
+                            virtio_input_event::multitouch_tracking_id(slot),
+                            virtio_input_event::multitouch_absolute_x(x),
+                            virtio_input_event::multitouch_absolute_y(y),
+                            virtio_input_event::touch(true),
+                        ],
+                        EventDeviceKind::Touchscreen,
+                    );
+                }
+                KeymapAction::TouchUp { slot } => {
+                    self.virtual_touch_slots &= !(1u32 << slot);
+                    if self.virtual_touch_slots == 0 {
+                        self.display_event_dispatcher.dispatch(
+                            window,
+                            &[
+                                virtio_input_event::multitouch_slot(slot),
+                                virtio_input_event::multitouch_tracking_id(-1),
+                                virtio_input_event::touch(false),
+                            ],
+                            EventDeviceKind::Touchscreen,
+                        );
+                    } else {
+                        self.display_event_dispatcher.dispatch(
+                            window,
+                            &[
+                                virtio_input_event::multitouch_slot(slot),
+                                virtio_input_event::multitouch_tracking_id(-1),
+                            ],
+                            EventDeviceKind::Touchscreen,
+                        );
+                    }
+                }
+                KeymapAction::GuestKey { code, down } => {
+                    self.display_event_dispatcher.dispatch(
+                        window,
+                        &[virtio_input_event::key(code, down, false)],
+                        EventDeviceKind::Keyboard,
+                    );
+                }
+            }
+        }
+    }
+
     fn handle_control_request(&mut self, req: ControlRequest) {
         let primary_hwnd = match self.gui_window_handles.first().copied() {
             Some(h) => h,
@@ -767,6 +925,7 @@ impl WindowMessageDispatcher {
                     "visible": visible,
                     "minimized": minimized,
                     "surface_ready": surface_ready,
+                    "keymap_enabled": self.keymap_engine.is_enabled(),
                 })
                 .to_string()
             }
@@ -779,18 +938,11 @@ impl WindowMessageDispatcher {
                         let s = clamp_external_touch_slot(slot);
                         let cx = x.clamp(0, (gw as i32 - 1).max(0));
                         let cy = y.clamp(0, (gh as i32 - 1).max(0));
-                        self.external_touch_slots |= 1u32 << s;
-                        self.display_event_dispatcher.dispatch(
-                            proc.window(),
-                            &[
-                                virtio_input_event::multitouch_slot(s),
-                                virtio_input_event::multitouch_tracking_id(s),
-                                virtio_input_event::multitouch_absolute_x(cx),
-                                virtio_input_event::multitouch_absolute_y(cy),
-                                virtio_input_event::touch(true),
-                            ],
-                            EventDeviceKind::Touchscreen,
-                        );
+                        self.apply_keymap_actions(vec![KeymapAction::TouchDown {
+                            slot: s,
+                            x: cx,
+                            y: cy,
+                        }]);
                         r#"{"ok":true}"#.to_string()
                     }
                 } else {
@@ -798,45 +950,68 @@ impl WindowMessageDispatcher {
                 }
             }
             ControlCommand::TouchUp { slot } => {
-                if let Some(proc) = self.in_use_gui_windows.get(&primary_hwnd) {
+                if self.in_use_gui_windows.contains_key(&primary_hwnd) {
                     let s = clamp_external_touch_slot(slot);
-                    self.external_touch_slots &= !(1u32 << s);
-                    if self.external_touch_slots == 0 {
-                        self.display_event_dispatcher.dispatch(
-                            proc.window(),
-                            &[
-                                virtio_input_event::multitouch_slot(s),
-                                virtio_input_event::multitouch_tracking_id(-1),
-                                virtio_input_event::touch(false),
-                            ],
-                            EventDeviceKind::Touchscreen,
-                        );
-                    } else {
-                        self.display_event_dispatcher.dispatch(
-                            proc.window(),
-                            &[
-                                virtio_input_event::multitouch_slot(s),
-                                virtio_input_event::multitouch_tracking_id(-1),
-                            ],
-                            EventDeviceKind::Touchscreen,
-                        );
-                    }
+                    self.apply_keymap_actions(vec![KeymapAction::TouchUp { slot: s }]);
                     r#"{"ok":true}"#.to_string()
                 } else {
                     r#"{"ok":false,"error":"surface_not_ready"}"#.to_string()
                 }
             }
             ControlCommand::Key { code, down } => {
-                if let Some(proc) = self.in_use_gui_windows.get(&primary_hwnd) {
-                    self.display_event_dispatcher.dispatch(
-                        proc.window(),
-                        &[virtio_input_event::key(code, down, false)],
-                        EventDeviceKind::Keyboard,
-                    );
+                if self.in_use_gui_windows.contains_key(&primary_hwnd) {
+                    self.apply_keymap_actions(vec![KeymapAction::GuestKey { code, down }]);
                     r#"{"ok":true}"#.to_string()
                 } else {
                     r#"{"ok":false,"error":"surface_not_ready"}"#.to_string()
                 }
+            }
+            ControlCommand::GetKeymap => serde_json::json!({
+                "ok": true,
+                "enabled": self.keymap_engine.is_enabled(),
+                "profile": self.keymap_engine.profile(),
+            })
+            .to_string(),
+            ControlCommand::SetKeymap { profile } => {
+                let actions = self.keymap_engine.load_profile(profile);
+                self.apply_keymap_actions(actions);
+                self.sync_keymap_ticker();
+                serde_json::json!({
+                    "ok": true,
+                    "enabled": self.keymap_engine.is_enabled(),
+                    "bindings": self.keymap_engine.profile().bindings.len(),
+                })
+                .to_string()
+            }
+            ControlCommand::LoadKeymap { path } => {
+                match self.keymap_engine.load_from_file(Path::new(&path)) {
+                    Ok(actions) => {
+                        self.apply_keymap_actions(actions);
+                        self.sync_keymap_ticker();
+                        serde_json::json!({
+                            "ok": true,
+                            "name": self.keymap_engine.profile().name,
+                            "enabled": self.keymap_engine.is_enabled(),
+                            "bindings": self.keymap_engine.profile().bindings.len(),
+                        })
+                        .to_string()
+                    }
+                    Err(e) => serde_json::json!({
+                        "ok": false,
+                        "error": format!("{:#}", e),
+                    })
+                    .to_string(),
+                }
+            }
+            ControlCommand::SetKeymapEnabled { enabled } => {
+                let actions = self.keymap_engine.set_enabled(enabled);
+                self.apply_keymap_actions(actions);
+                self.sync_keymap_ticker();
+                serde_json::json!({
+                    "ok": true,
+                    "enabled": self.keymap_engine.is_enabled(),
+                })
+                .to_string()
             }
             ControlCommand::SetRect { x, y, w, h, show } => {
                 let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
@@ -878,9 +1053,15 @@ impl WindowMessageDispatcher {
     fn shutdown(&mut self) {
         info!("Shutting down all windows and message loop");
 
-        // Stop accepting control pipe commands before tearing down any windows.
+        // Stop background IPC/input threads before tearing down any windows.
         if let Some(mut pipe) = self.control_pipe.take() {
             pipe.stop();
+        }
+        if let Some(mut poller) = self.gamepad_poller.take() {
+            poller.stop();
+        }
+        if let Some(mut ticker) = self.keymap_ticker.take() {
+            ticker.stop();
         }
 
         // Destroy all GUI windows.
